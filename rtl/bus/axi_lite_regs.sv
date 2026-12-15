@@ -73,6 +73,13 @@ module axi_lite_regs
     output logic [31:0]               exec_mode_o,
 
     // -----------------------------------------------------------------------
+    //  Microcode load port (host writes 128-bit words into the ucode SRAM)
+    // -----------------------------------------------------------------------
+    output logic                      uc_wr_en_o,
+    output logic [9:0]                uc_wr_addr_o,
+    output logic [127:0]              uc_wr_data_o,
+
+    // -----------------------------------------------------------------------
     //  Graph Mode status inputs (read-only)
     // -----------------------------------------------------------------------
     input  logic [31:0]               graph_status_i,
@@ -103,6 +110,9 @@ module axi_lite_regs
     logic [31:0] reg_token_idx;
     logic [31:0] reg_debug_ctrl;
     logic [31:0] reg_exec_mode;
+    logic [31:0] reg_ucode_wdata0, reg_ucode_wdata1, reg_ucode_wdata2, reg_ucode_wdata3;
+    logic [31:0] reg_ucode_waddr;
+    logic        uc_wr_en_r;
 
     // Soft-reset hold counter (holds reset for 4 cycles)
     logic [2:0]  soft_reset_cnt;
@@ -220,6 +230,12 @@ module axi_lite_regs
             reg_token_idx      <= 32'd0;
             reg_debug_ctrl     <= 32'd0;
             reg_exec_mode      <= 32'd0;
+            reg_ucode_wdata0   <= 32'd0;
+            reg_ucode_wdata1   <= 32'd0;
+            reg_ucode_wdata2   <= 32'd0;
+            reg_ucode_wdata3   <= 32'd0;
+            reg_ucode_waddr    <= 32'd0;
+            uc_wr_en_r         <= 1'b0;
             soft_reset_cnt     <= 3'd0;
         end else begin
             // ----------------------------------------------------------
@@ -243,6 +259,8 @@ module axi_lite_regs
             // ----------------------------------------------------------
             //  Register write decode
             // ----------------------------------------------------------
+            // ucode write strobe is a single-cycle pulse; default low
+            uc_wr_en_r <= 1'b0;
             if (wr_en) begin
                 case (wr_addr[7:0])   // decode lower 8 bits of address
                     REG_CTRL[7:0]: begin
@@ -265,6 +283,15 @@ module axi_lite_regs
                     REG_TOKEN_IDX[7:0]:      reg_token_idx      <= strb_write(reg_token_idx,      wr_data, wr_strb);
                     REG_DEBUG_CTRL[7:0]:     reg_debug_ctrl     <= strb_write(reg_debug_ctrl,     wr_data, wr_strb);
                     REG_EXEC_MODE[7:0]:      reg_exec_mode      <= strb_write(reg_exec_mode,      wr_data, wr_strb);
+                    REG_UCODE_WDATA0[7:0]:   reg_ucode_wdata0   <= strb_write(reg_ucode_wdata0,   wr_data, wr_strb);
+                    REG_UCODE_WDATA1[7:0]:   reg_ucode_wdata1   <= strb_write(reg_ucode_wdata1,   wr_data, wr_strb);
+                    REG_UCODE_WDATA2[7:0]:   reg_ucode_wdata2   <= strb_write(reg_ucode_wdata2,   wr_data, wr_strb);
+                    REG_UCODE_WDATA3[7:0]:   reg_ucode_wdata3   <= strb_write(reg_ucode_wdata3,   wr_data, wr_strb);
+                    REG_UCODE_WADDR[7:0]:    reg_ucode_waddr    <= strb_write(reg_ucode_waddr,    wr_data, wr_strb);
+                    REG_UCODE_WCMD[7:0]: begin
+                        if (wr_strb[0] && wr_data[0])
+                            uc_wr_en_r <= 1'b1;
+                    end
                     // REG_GRAPH_STATUS, REG_GRAPH_PC, REG_GRAPH_LAST_OP are read-only
                     default: ;  // unmapped -- silently ignore
                 endcase
@@ -321,6 +348,12 @@ module axi_lite_regs
                     REG_TOKEN_IDX[7:0]:      s_axil_rdata <= reg_token_idx;
                     REG_DEBUG_CTRL[7:0]:     s_axil_rdata <= reg_debug_ctrl;
                     REG_EXEC_MODE[7:0]:      s_axil_rdata <= reg_exec_mode;
+                    REG_UCODE_WDATA0[7:0]:   s_axil_rdata <= reg_ucode_wdata0;
+                    REG_UCODE_WDATA1[7:0]:   s_axil_rdata <= reg_ucode_wdata1;
+                    REG_UCODE_WDATA2[7:0]:   s_axil_rdata <= reg_ucode_wdata2;
+                    REG_UCODE_WDATA3[7:0]:   s_axil_rdata <= reg_ucode_wdata3;
+                    REG_UCODE_WADDR[7:0]:    s_axil_rdata <= reg_ucode_waddr;
+                    REG_UCODE_WCMD[7:0]:     s_axil_rdata <= 32'd0;
                     REG_GRAPH_STATUS[7:0]:   s_axil_rdata <= graph_status_i;
                     REG_GRAPH_PC[7:0]:       s_axil_rdata <= graph_pc_i;
                     REG_GRAPH_LAST_OP[7:0]:  s_axil_rdata <= graph_last_op_i;
@@ -352,6 +385,12 @@ module axi_lite_regs
     assign token_idx_o      = reg_token_idx;
     assign debug_ctrl_o     = reg_debug_ctrl;
     assign exec_mode_o      = reg_exec_mode;
+
+    // Microcode load port
+    assign uc_wr_en_o   = uc_wr_en_r;
+    assign uc_wr_addr_o = reg_ucode_waddr[9:0];
+    assign uc_wr_data_o = {reg_ucode_wdata3, reg_ucode_wdata2,
+                           reg_ucode_wdata1, reg_ucode_wdata0};
 
     // START is a single-cycle pulse derived from the register bit
     assign start_pulse_o = reg_ctrl[CTRL_START];

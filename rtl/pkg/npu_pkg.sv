@@ -90,6 +90,13 @@ package npu_pkg;
 
     // Graph Mode registers
     parameter logic [AXIL_ADDR_W-1:0] REG_EXEC_MODE     = 32'h38;
+    // Microcode load port: host writes 128-bit ucode words into the ucode SRAM
+    parameter logic [AXIL_ADDR_W-1:0] REG_UCODE_WDATA0  = 32'h40;
+    parameter logic [AXIL_ADDR_W-1:0] REG_UCODE_WDATA1  = 32'h44;
+    parameter logic [AXIL_ADDR_W-1:0] REG_UCODE_WDATA2  = 32'h48;
+    parameter logic [AXIL_ADDR_W-1:0] REG_UCODE_WDATA3  = 32'h4C;
+    parameter logic [AXIL_ADDR_W-1:0] REG_UCODE_WADDR   = 32'h50;
+    parameter logic [AXIL_ADDR_W-1:0] REG_UCODE_WCMD    = 32'h54;
     parameter logic [AXIL_ADDR_W-1:0] REG_GRAPH_STATUS  = 32'h3C;
     parameter logic [AXIL_ADDR_W-1:0] REG_GRAPH_PC      = 32'h40;
     parameter logic [AXIL_ADDR_W-1:0] REG_GRAPH_LAST_OP = 32'h44;

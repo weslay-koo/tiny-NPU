@@ -96,6 +96,9 @@ module top
     wire [31:0] reg_token_idx;
     wire [31:0] reg_debug_ctrl;
     wire [31:0] reg_exec_mode;
+    wire        uc_wr_en;
+    wire [9:0]  uc_wr_addr;
+    wire [127:0] uc_wr_data;
 
     // Graph mode status (tied to 0 until graph_top is instantiated)
     logic [31:0] graph_status_w;
@@ -244,6 +247,9 @@ module top
         .token_idx_o      (reg_token_idx),
         .debug_ctrl_o     (reg_debug_ctrl),
         .exec_mode_o      (reg_exec_mode),
+        .uc_wr_en_o       (uc_wr_en),
+        .uc_wr_addr_o     (uc_wr_addr),
+        .uc_wr_data_o     (uc_wr_data),
         .graph_status_i   (graph_status_w),
         .graph_pc_i       (graph_pc_w),
         .graph_last_op_i  (graph_last_op_w),
@@ -340,10 +346,10 @@ module top
         .addr_a (uc_rd_addr[$clog2(P_UCODE_DEPTH)-1:0]),
         .din_a  (128'b0),
         .dout_a (uc_rd_data),
-        .en_b   (1'b0),
-        .we_b   (1'b0),
-        .addr_b ({$clog2(P_UCODE_DEPTH){1'b0}}),
-        .din_b  (128'b0),
+        .en_b   (uc_wr_en),
+        .we_b   (uc_wr_en),
+        .addr_b (uc_wr_addr),
+        .din_b  (uc_wr_data),
         .dout_b ()
     );
 

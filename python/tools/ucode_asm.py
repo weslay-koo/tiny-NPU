@@ -93,6 +93,9 @@ def parse_line(line):
         raise ValueError(f"Unknown opcode: {mnemonic}")
 
     opcode = OPCODES[mnemonic]
+    # NOTE: keys must match encode_instruction()' keyword arguments, which are
+    # case-sensitive (M/N/K).  The parser lower-cases keys, so store them in
+    # upper case here and let encode_instruction(**fields) bind them.
     fields = {'opcode': opcode, 'flags': 0, 'dst': 0, 'src0': 0, 'src1': 0,
               'M': 0, 'N': 0, 'K': 0, 'imm': 0}
 
@@ -103,8 +106,10 @@ def parse_line(line):
         key, val = part.split('=', 1)
         key = key.strip().lower()
         val = parse_int(val)
-        if key in fields:
-            fields[key] = val
+        for field in fields:
+            if field.lower() == key:
+                fields[field] = val
+                break
 
     return fields
 
