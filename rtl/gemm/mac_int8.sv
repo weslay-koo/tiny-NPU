@@ -17,7 +17,9 @@ module mac_int8 #(
 );
 
     // Stage 1: multiply
-    logic signed [2*DATA_W-1:0] product;
+    // Force the 8x8 multiply into a DSP48 (LUT-based inference was used by default,
+    // which inflated LUT usage and hurt timing).
+    (* use_dsp = "yes" *) logic signed [2*DATA_W-1:0] product;
     logic                       en_d1;
     logic                       clear_d1;
 
