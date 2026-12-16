@@ -97,6 +97,19 @@ package npu_pkg;
     parameter logic [AXIL_ADDR_W-1:0] REG_UCODE_WDATA3  = 32'h4C;
     parameter logic [AXIL_ADDR_W-1:0] REG_UCODE_WADDR   = 32'h50;
     parameter logic [AXIL_ADDR_W-1:0] REG_UCODE_WCMD    = 32'h54;
+
+    // GEMM debug SRAM port: the host fills and reads the 1 KB GEMM byte SRAM
+    // directly (A @0x000, B @0x100, C @0x200), so ucode -> GEMM can be
+    // exercised before the DMA data path exists.
+    parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SADDR    = 32'h58;   // [9:0] byte address
+    parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SDATA    = 32'h5C;   // [7:0] write data
+    parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SRDATA   = 32'h60;   // [7:0] read data (read-only)
+    parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SCTRL    = 32'h64;   // access trigger bits
+
+    // REG_GEMM_SCTRL bits: write 1 to trigger, the register reads as 0
+    parameter int GEMM_SCTRL_WR  = 0;   // write SDATA to SRAM[SADDR] (one cycle)
+    parameter int GEMM_SCTRL_RD  = 1;   // read SRAM[SADDR] into SRDATA (ignored if WR is also set)
+    parameter int GEMM_SCTRL_INC = 2;   // SADDR := SADDR + 1 after this access (wraps at 1023)
     parameter logic [AXIL_ADDR_W-1:0] REG_GRAPH_STATUS  = 32'h3C;
     parameter logic [AXIL_ADDR_W-1:0] REG_GRAPH_PC      = 32'h40;
     parameter logic [AXIL_ADDR_W-1:0] REG_GRAPH_LAST_OP = 32'h44;

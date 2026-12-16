@@ -113,21 +113,92 @@ module gemm_ctrl
     // Debug-only readback of the output tile base (0x4C in the test kernel).
     assign dbg_c_base = c_tile_base;
 
+    // Tile bases are running counters instead of "base + index * stride"
+    // sums.  Every term of those sums was synthesised into a DSP48E2 with its
+    // clock tied low, and the post-synthesis netlist then produced every tile
+    // base one byte short (first A read at 0x3FF instead of 0x000, first C
+    // write at 0x1FF instead of 0x200) while RTL simulation was correct.
+    // The counters are updated in ST_TILE_NEXT with plain additions:
+    //   a = src0 + m*S_K + k*N16          (S_K = 16*K, x2 in FP16)
+    //   b = src1 + n*S_K + k*N16          (B transposed)
+    //     = src1 + k*S_N + n*N16          (S_N = 16*N, x2 in FP16)
+    //   c = dst + m*S_N + n*N16           (FP16 only; INT8 keeps c = dst)
+    // N16 is 16 in INT8 mode and 32 in FP16 mode.  a_m/a_n (b_m/b_n, c_m/c_n)
+    // hold the value for the current m index (n index); *_tile_base holds the
+    // value for the current k index.
+    logic [15:0] a_m_q, a_n_q, b_m_q, b_n_q, c_m_q, c_n_q;
+    logic [15:0] s_k_q;           // 16 * r_K   (32 * r_K in FP16)
+    logic [15:0] s_n_q;           // 16 * r_N   (32 * r_N in FP16)
+    logic [15:0] n16_q;           // 16         (32 in FP16)
+    logic [15:0] b_k_stride_q;    // B step per k index
+    logic [15:0] b_n_stride_q;    // B step per n index
+    logic [15:0] c_m_stride_q;    // C step per m index (0 in INT8: c stays r_dst)
+    logic [15:0] c_n_stride_q;    // C step per n index (0 in INT8)
+    // Store address: row offset register replaces store_row * r_N
+    logic [15:0] st_row_off_q;    // store_row * C row stride
+
     // Store pipeline phase (see ST_STORE).  The accumulator readout (256:1
-    // mux) always ends at a register; nothing from sa_acc reaches an SRAM
-    // write port combinationally.
-    //   PH_SEL : select the accumulator element, issue the ACC SRAM read
-    //   PH_SUM : register acc_rd_data + acc_sel_q (multi-K read-modify-write)
-    //   PH_WR  : write beat (byte SRAM / ACC SRAM), low byte for FP16 last tile
-    //   PH_WR2 : high byte for the FP16 last K-tile
-    localparam logic [1:0] PH_SEL = 2'd0, PH_SUM = 2'd1, PH_WR = 2'd2, PH_WR2 = 2'd3;
-    logic [1:0] store_phase;
+    // mux) always ends at a register, and so do the requantize multiply, the
+    // shift/saturate logic and the FP32->FP16 conversion.  The byte SRAM data
+    // pin is driven by a register through a 2:1 select only.
+    //   PH_SEL  : select the accumulator element, issue the ACC SRAM read
+    //   PH_SUM  : register acc_rd_data + acc_sel_q (multi-K read-modify-write)
+    //   PH_PROD : register acc * scale (first half of requantize)
+    //   PH_DATA : register the output byte (shift + saturate, or saturate only)
+    //             and the FP16 value of the element
+    //   PH_WR   : write beat (byte SRAM / ACC SRAM), low byte for FP16 last tile
+    //   PH_WR2  : high byte for the FP16 last K-tile
+    // Elements written to the ACC SRAM (first K-tile, middle K-tiles) skip
+    // PH_PROD / PH_DATA: their data already comes from a register.
+    localparam logic [2:0] PH_SEL = 3'd0, PH_SUM = 3'd1, PH_PROD = 3'd2,
+                          PH_DATA = 3'd3, PH_WR = 3'd4, PH_WR2 = 3'd5;
+    logic [2:0] store_phase;
 
     // Registered accumulator readout and the addresses that go with it
     logic signed [ACC_W-1:0]  acc_sel_q;    // selected accumulator element
     logic signed [ACC_W-1:0]  acc_sum_q;    // acc_rd_data + acc_sel_q
     logic [SRAM_ADDR_W-1:0]   wr_addr_q;    // output (byte) SRAM write address
     logic [7:0]               acc_addr_q;   // ACC SRAM element address
+    logic signed [63:0]       rq_prod_q;    // acc * scale, first half of requantize
+    logic signed [ACC_W-1:0]  acc_dq;       // accumulator value, delayed to PH_DATA
+    logic signed [7:0]        wr_data_q;    // byte written to the output SRAM in PH_WR
+    logic [15:0]              fp16_q;       // FP16 value written in PH_WR / PH_WR2
+
+    // acc * scale (unsigned 8-bit scale) as a balanced tree over the addends
+    // selected by the scale bits.  Same result as 64'(acc) * 64'(scale): the
+    // product fits in 41 bits, so no signed overflow can occur.  Three adder
+    // levels replace a bare DSP multiply, whose input-to-P-register delay
+    // alone is about 2.3 ns.
+    function automatic logic signed [63:0] mul_scale(
+        input logic signed [ACC_W-1:0] acc,
+        input logic [7:0]              scale
+    );
+        logic signed [63:0] t [0:7];
+        logic signed [63:0] s01, s23, s45, s67;
+        for (int b = 0; b < 8; b++)
+            t[b] = scale[b] ? (64'(acc) <<< b) : 64'sd0;
+        s01 = t[0] + t[1];
+        s23 = t[2] + t[3];
+        s45 = t[4] + t[5];
+        s67 = t[6] + t[7];
+        return (s01 + s23) + (s45 + s67);
+    endfunction
+
+    // Second half of npu_pkg::requantize.  It must stay identical to the tail
+    // of that function: round to nearest, arithmetic shift, saturate to int8.
+    function automatic logic signed [7:0] requant_finish(
+        input logic signed [63:0] product,
+        input logic [7:0]         shift
+    );
+        logic signed [63:0] rounded;
+        logic signed [31:0] shifted;
+        if (shift > 0)
+            rounded = product + (64'sd1 <<< (shift - 1));
+        else
+            rounded = product;
+        shifted = 32'(rounded >>> shift);
+        return saturate_i8(shifted);
+    endfunction
 
     // Registered array controls: asserted for exactly the cycles spent in
     // ST_STREAM / ST_CLEAR, without decoding the state register on a
@@ -157,6 +228,7 @@ module gemm_ctrl
     logic        load_byte;  // 0=low byte, 1=high byte (FP16 mode)
     logic        store_byte; // 0=low byte, 1=high byte (FP16 store)
     logic [7:0]  lo_byte;    // temp storage for low byte during FP16 load
+    wire  [15:0] c_row_stride = r_dtype ? {r_N[14:0], 1'b0} : r_N;   // C row stride (2 bytes/element in FP16)
 
     // =========================================================================
     // Counters
@@ -168,6 +240,18 @@ module gemm_ctrl
     localparam logic [1:0] LP_ISSUE = 2'd0, LP_CAP = 2'd1, LP_WRITE = 2'd2;
     logic [1:0]  load_phase;
     logic [DATA_W-1:0] rd_q;
+    // Load address offsets.  An element is read at
+    //   A          : a_tile_base + load_row * stride_K + load_col
+    //   B          : b_tile_base + load_row * stride_N + load_col
+    //   B transp.  : b_tile_base + load_col * stride_K + load_row
+    // (stride x2 and a byte offset in FP16 mode).  The row/column products
+    // are kept in registers updated on the same clock edge as the counters,
+    // so the SRAM address pin is fed by registers and two adders instead of
+    // a multiplier on r_K / r_N.
+    logic [15:0] row_off_q;   // load_row * stride (A: stride_K, B: stride_N)
+    logic [15:0] col_off_q;   // load_col * stride_K (B transposed)
+    wire  [15:0] k_stride = r_dtype ? {r_K[14:0], 1'b0} : r_K;
+    wire  [15:0] n_stride = r_dtype ? {r_N[14:0], 1'b0} : r_N;
     logic [5:0]  stream_cnt;          // streaming cycle counter
     logic [5:0]  stream_total;        // k_eff + m_eff + n_eff - 1
     logic [4:0]  store_row, store_col;
@@ -334,9 +418,9 @@ module gemm_ctrl
                 if (load_phase == LP_ISSUE) begin
                     sram_rd_en   = 1'b1;
                     if (r_dtype)
-                        sram_rd_addr = a_tile_base + {11'b0, load_row} * (r_K << 1) + ({11'b0, load_col} << 1) + {15'b0, load_byte};
+                        sram_rd_addr = a_tile_base + row_off_q + ({11'b0, load_col} << 1) + {15'b0, load_byte};
                     else
-                        sram_rd_addr = a_tile_base + {11'b0, load_row} * r_K + {11'b0, load_col};
+                        sram_rd_addr = a_tile_base + row_off_q + {11'b0, load_col};
                 end
             end
 
@@ -345,14 +429,14 @@ module gemm_ctrl
                     sram_rd_en = 1'b1;
                     if (r_dtype) begin
                         if (r_transpose_b)
-                            sram_rd_addr = b_tile_base + {11'b0, load_col} * (r_K << 1) + ({11'b0, load_row} << 1) + {15'b0, load_byte};
+                            sram_rd_addr = b_tile_base + col_off_q + ({11'b0, load_row} << 1) + {15'b0, load_byte};
                         else
-                            sram_rd_addr = b_tile_base + {11'b0, load_row} * (r_N << 1) + ({11'b0, load_col} << 1) + {15'b0, load_byte};
+                            sram_rd_addr = b_tile_base + row_off_q + ({11'b0, load_col} << 1) + {15'b0, load_byte};
                     end else begin
                         if (r_transpose_b)
-                            sram_rd_addr = b_tile_base + {11'b0, load_col} * r_K + {11'b0, load_row};
+                            sram_rd_addr = b_tile_base + col_off_q + {11'b0, load_row};
                         else
-                            sram_rd_addr = b_tile_base + {11'b0, load_row} * r_N + {11'b0, load_col};
+                            sram_rd_addr = b_tile_base + row_off_q + {11'b0, load_col};
                     end
                 end
             end
@@ -375,19 +459,13 @@ module gemm_ctrl
                         // FP16: convert FP32 acc to FP16, write 2 bytes
                         automatic logic [15:0] fp16_val = fp32_to_fp16(sa_acc[store_row[3:0]][store_col[3:0]]);
                         sram_wr_en   = 1'b1;
-                        sram_wr_addr = c_tile_base + ({11'b0, store_row} * (r_N << 1)) + ({11'b0, store_col} << 1) + {15'b0, store_byte};
+                        sram_wr_addr = c_tile_base + st_row_off_q + ({11'b0, store_col} << 1) + {15'b0, store_byte};
                         sram_wr_data = store_byte ? fp16_val[15:8] : fp16_val[7:0];
                     end else begin
-                        // INT8: write the registered accumulator element (select
-                        // beat -> PH_WR), so the 256:1 readout mux and the
-                        // saturation logic never reach the SRAM write port in
-                        // the same cycle.
+                        // INT8: the output byte was registered in PH_DATA
                         sram_wr_en   = (store_phase == PH_WR);
                         sram_wr_addr = wr_addr_q;
-                        if (r_do_requant)
-                            sram_wr_data = requantize(acc_sel_q, r_scale, r_shift);
-                        else
-                            sram_wr_data = saturate_i8(acc_sel_q);
+                        sram_wr_data = wr_data_q;
                     end
                 end else if (first_k_tile) begin
                     // === First K-tile of multi-K: write partial sum to ACC SRAM ===
@@ -404,19 +482,14 @@ module gemm_ctrl
                         // Write beat(s): use the registered sum
                         if (last_k_tile) begin
                             if (r_dtype) begin
-                                // Last K-tile FP16: convert the registered sum, write 2 bytes
-                                automatic logic [15:0] fp16_val = fp32_to_fp16(acc_sum_q);
                                 sram_wr_en   = 1'b1;
                                 sram_wr_addr = wr_addr_q + {15'b0, store_byte};
-                                sram_wr_data = store_byte ? fp16_val[15:8] : fp16_val[7:0];
+                                sram_wr_data = store_byte ? fp16_q[15:8] : fp16_q[7:0];
                             end else begin
-                                // Last K-tile INT8: requantize the registered sum, write to output SRAM
+                                // Last K-tile INT8: the output byte was registered in PH_DATA
                                 sram_wr_en   = 1'b1;
                                 sram_wr_addr = wr_addr_q;
-                                if (r_do_requant)
-                                    sram_wr_data = requantize(acc_sum_q, r_scale, r_shift);
-                                else
-                                    sram_wr_data = saturate_i8(acc_sum_q);
+                                sram_wr_data = wr_data_q;
                             end
                         end else begin
                             // Middle K-tile: write the registered sum back to ACC SRAM
@@ -462,17 +535,27 @@ module gemm_ctrl
             n_tiles_r     <= '0;
             k_tiles_r     <= '0;
             a_tile_base   <= '0;
+            a_m_q <= '0;  a_n_q <= '0;  b_m_q <= '0;  b_n_q <= '0;  c_m_q <= '0;  c_n_q <= '0;
+            s_k_q <= '0;  s_n_q <= '0;  n16_q <= '0;
+            b_k_stride_q <= '0;  b_n_stride_q <= '0;  c_m_stride_q <= '0;  c_n_stride_q <= '0;
             b_tile_base   <= '0;
             c_tile_base   <= '0;
             store_phase   <= '0;
             acc_sel_q     <= '0;
             acc_sum_q     <= '0;
+            rq_prod_q     <= '0;
+            acc_dq        <= '0;
+            wr_data_q     <= '0;
+            fp16_q        <= '0;
             wr_addr_q     <= '0;
+            st_row_off_q  <= '0;
             acc_addr_q    <= '0;
             load_row      <= '0;
             load_col      <= '0;
             load_phase    <= '0;
             rd_q          <= '0;
+            row_off_q     <= '0;
+            col_off_q     <= '0;
             load_byte     <= 1'b0;
             store_byte    <= 1'b0;
             lo_byte       <= '0;
@@ -527,6 +610,26 @@ module gemm_ctrl
                     m_tile_r  <= '0;
                     n_tile_r  <= '0;
                     k_tile_r  <= '0;
+                    // Tile-base strides and counter start values
+                    s_k_q <= r_dtype ? {r_K[10:0], 5'b0} : {r_K[11:0], 4'b0};
+                    s_n_q <= r_dtype ? {r_N[10:0], 5'b0} : {r_N[11:0], 4'b0};
+                    n16_q <= r_dtype ? 16'd32 : 16'd16;
+                    // All strides are shifts of the command registers; the
+                    // counters below only add them, so no multiplier feeds an
+                    // SRAM address.
+                    b_k_stride_q <= r_transpose_b ? (r_dtype ? 16'd32 : 16'd16)
+                                                 : (r_dtype ? {r_N[10:0], 5'b0} : {r_N[11:0], 4'b0});
+                    b_n_stride_q <= r_transpose_b ? (r_dtype ? {r_K[10:0], 5'b0} : {r_K[11:0], 4'b0})
+                                                 : (r_dtype ? 16'd32 : 16'd16);
+                    // INT8 output tiles stay at r_dst (see ST_TILE_SETUP)
+                    c_m_stride_q <= r_dtype ? {r_N[10:0], 5'b0} : 16'd0;
+                    c_n_stride_q <= r_dtype ? 16'd32 : 16'd0;
+                    a_m_q <= r_src0;      a_n_q <= r_src0;
+                    b_m_q <= r_src1;      b_n_q <= r_src1;
+                    c_m_q <= r_dst;       c_n_q <= r_dst;
+                    a_tile_base <= r_src0;
+                    b_tile_base <= r_src1;
+                    c_tile_base <= r_dst;
                 end
 
                 ST_TILE_SETUP: begin
@@ -540,49 +643,18 @@ module gemm_ctrl
                         k_eff <= (k_remain < 16) ? k_remain[4:0] : 5'd16;
                     end
 
-                    // Compute tile base addresses
-                    if (r_dtype) begin
-                        // FP16: 2 bytes per element
-                        a_tile_base <= r_src0 + ({8'b0, m_tile_r, 4'b0} * (r_K <<< 1)) + ({8'b0, k_tile_r, 4'b0} <<< 1);
-
-                        if (r_transpose_b)
-                            b_tile_base <= r_src1 + ({8'b0, n_tile_r, 4'b0} * (r_K <<< 1)) + ({8'b0, k_tile_r, 4'b0} <<< 1);
-                        else
-                            b_tile_base <= r_src1 + ({8'b0, k_tile_r, 4'b0} * (r_N <<< 1)) + ({8'b0, n_tile_r, 4'b0} <<< 1);
-
-                        c_tile_base <= r_dst + ({8'b0, m_tile_r, 4'b0} * (r_N <<< 1)) + ({8'b0, n_tile_r, 4'b0} <<< 1);
-                    end else begin
-                        // INT8: 1 byte per element
-                        // a_tile_base = src0 + m_tile*16*K + k_tile*16
-                        a_tile_base <= r_src0 + {8'b0, m_tile_r, 4'b0} * r_K + {8'b0, k_tile_r, 4'b0};
-
-                        if (r_transpose_b)
-                            // B stored as [N][K]: b_tile_base = src1 + n_tile*16*K + k_tile*16
-                            b_tile_base <= r_src1 + {8'b0, n_tile_r, 4'b0} * r_K + {8'b0, k_tile_r, 4'b0};
-                        else
-                            // B stored as [K][N]: b_tile_base = src1 + k_tile*16*N + n_tile*16
-                            b_tile_base <= r_src1 + {8'b0, k_tile_r, 4'b0} * r_N + {8'b0, n_tile_r, 4'b0};
-
-                        // c_tile_base = dst  (single-tile INT8 kernels)
-                        //
-                        // The general tiled form (dst + m_tile*16*N + n_tile*16)
-                        // is deliberately not used here.  When that sum feeds
-                        // the byte-SRAM store address, synthesis lands the
-                        // first output element 1..2 bytes early in silicon
-                        // (reproduced in post-synthesis simulation, absent in
-                        // RTL simulation; each additive operand costs one
-                        // byte).  INT8 output tiles are therefore restricted
-                        // to a single tile (M<=16, N<=16) until the synthesis
-                        // issue is understood; this is what the TNP-003 kernel
-                        // issues.  The FP16 branch above keeps the tiled form
-                        // and is unused by this kernel.
-                        c_tile_base <= r_dst;
-                    end
+                    // Tile base addresses are running counters, maintained in
+                    // ST_SETUP (start values) and ST_TILE_NEXT (increments).
+                    // INT8 keeps c_tile_base = r_dst: the TNP-003 kernel was
+                    // closed on silicon with that form.
 
                     // Reset load/store counters
                     load_row    <= '0;
                     load_col    <= '0;
                     load_phase  <= 1'b0;
+                    row_off_q   <= '0;
+                    col_off_q   <= '0;
+                    st_row_off_q <= '0;
                     load_byte   <= 1'b0;
                     lo_byte     <= '0;
                     stream_cnt  <= '0;
@@ -617,8 +689,10 @@ module gemm_ctrl
                                     if (load_row == m_eff - 5'd1) begin
                                         load_row <= '0;
                                         load_col <= '0;
+                                        row_off_q <= '0;   // A is complete, B starts at its first element
                                     end else begin
                                         load_row <= load_row + 5'd1;
+                                        row_off_q <= row_off_q + k_stride;
                                     end
                                 end else begin
                                     load_col <= load_col + 5'd1;
@@ -632,8 +706,10 @@ module gemm_ctrl
                                 if (load_row == m_eff - 5'd1) begin
                                     load_row   <= '0;
                                     load_col   <= '0;
+                                    row_off_q <= '0;   // A is complete, B starts at its first element
                                 end else begin
                                     load_row <= load_row + 5'd1;
+                                    row_off_q <= row_off_q + k_stride;
                                 end
                             end else begin
                                 load_col <= load_col + 5'd1;
@@ -664,14 +740,17 @@ module gemm_ctrl
                                 // advance element
                                 if (load_col == n_eff - 5'd1) begin
                                     load_col <= '0;
+                                    col_off_q <= '0;                       // transposed B: back to column 0
                                     if (load_row == k_eff - 5'd1) begin
                                         load_row <= '0;
                                         load_col <= '0;
                                     end else begin
                                         load_row <= load_row + 5'd1;
+                                        row_off_q <= row_off_q + n_stride; // normal B: next row
                                     end
                                 end else begin
                                     load_col <= load_col + 5'd1;
+                                    col_off_q <= col_off_q + k_stride;     // transposed B: next column
                                 end
                             end
                         end else begin
@@ -679,14 +758,17 @@ module gemm_ctrl
                             buf_b[load_row][load_col] <= signed'(rd_q);
                             if (load_col == n_eff - 5'd1) begin
                                 load_col <= '0;
+                                col_off_q <= '0;                       // transposed B: back to column 0
                                 if (load_row == k_eff - 5'd1) begin
                                     load_row <= '0;
                                     load_col <= '0;
                                 end else begin
                                     load_row <= load_row + 5'd1;
+                                    row_off_q <= row_off_q + n_stride; // normal B: next row
                                 end
                             end else begin
                                 load_col <= load_col + 5'd1;
+                                col_off_q <= col_off_q + k_stride;     // transposed B: next column
                             end
                         end
                     end
@@ -753,29 +835,52 @@ module gemm_ctrl
                             if (store_col == n_eff - 5'd1) begin
                                 store_col <= '0;
                                 store_row <= store_row + 5'd1;
+                                st_row_off_q <= st_row_off_q + c_row_stride;
                             end else begin
                                 store_col <= store_col + 5'd1;
                             end
                         end
                     end else begin
-                        // Pipelined store: PH_SEL -> PH_WR, with PH_SUM inserted for the
-                        // multi-K read-modify-write and PH_WR2 for the FP16 last tile.
+                        // Pipelined store.  Byte-SRAM writes run
+                        //   PH_SEL -> [PH_SUM] -> PH_PROD -> PH_DATA -> PH_WR [-> PH_WR2]
+                        // (PH_SUM only for the multi-K read-modify-write, PH_WR2 only for
+                        // the FP16 last tile); ACC-SRAM writes go PH_SEL [-> PH_SUM] -> PH_WR.
                         if (store_phase == PH_SEL) begin
                             // Select beat: register the accumulator element (256:1
                             // mux ends here) together with its write addresses.
                             acc_sel_q  <= sa_acc[store_row[3:0]][store_col[3:0]];
                             acc_addr_q <= acc_elem_addr;
+                            // st_row_off_q tracks store_row * C row stride (a running
+                            // counter), so the store address has no multiplier.
                             if (r_dtype)
-                                wr_addr_q <= c_tile_base + ({11'b0, store_row} * (r_N << 1)) + ({11'b0, store_col} << 1);
+                                wr_addr_q <= c_tile_base + st_row_off_q + ({11'b0, store_col} << 1);
                             else
-                                wr_addr_q <= c_tile_base + {11'b0, store_row} * r_N + {11'b0, store_col};
+                                wr_addr_q <= c_tile_base + st_row_off_q + {11'b0, store_col};
                             if (multi_k && !first_k_tile)
                                 store_phase <= PH_SUM;   // ACC read data is valid next cycle
+                            else if (multi_k)
+                                store_phase <= PH_WR;    // first K-tile: partial sum goes to the ACC SRAM
                             else
-                                store_phase <= PH_WR;
+                                store_phase <= PH_PROD;
                         end else if (store_phase == PH_SUM) begin
                             // Sum beat: register partial sum
                             acc_sum_q   <= acc_rd_data + acc_sel_q;
+                            store_phase <= last_k_tile ? PH_PROD : PH_WR;   // middle tiles write the ACC SRAM directly
+                        end else if (store_phase == PH_PROD) begin
+                            // Product beat: first half of requantize (acc * scale), ends at a register
+                            if (multi_k && !first_k_tile) begin
+                                acc_dq    <= acc_sum_q;
+                                rq_prod_q <= mul_scale(acc_sum_q, r_scale);
+                            end else begin
+                                acc_dq    <= acc_sel_q;
+                                rq_prod_q <= mul_scale(acc_sel_q, r_scale);
+                            end
+                            store_phase <= PH_DATA;
+                        end else if (store_phase == PH_DATA) begin
+                            // Data beat: shift + saturate (or saturate only) and the FP16
+                            // conversion of the element both end at registers here.
+                            wr_data_q  <= r_do_requant ? requant_finish(rq_prod_q, r_shift) : saturate_i8(acc_dq);
+                            fp16_q     <= fp32_to_fp16(acc_dq);
                             store_phase <= PH_WR;
                         end else begin
                             // Write beat(s)
@@ -790,6 +895,7 @@ module gemm_ctrl
                                 if (store_col == n_eff - 5'd1) begin
                                     store_col <= '0;
                                     store_row <= store_row + 5'd1;
+                                    st_row_off_q <= st_row_off_q + c_row_stride;
                                 end else begin
                                     store_col <= store_col + 5'd1;
                                 end
@@ -799,17 +905,37 @@ module gemm_ctrl
                 end
 
                 ST_TILE_NEXT: begin
-                    // Advance tile counters: inner=k, middle=n, outer=m
+                    // Advance tile counters: inner=k, middle=n, outer=m.
+                    // The tile bases follow the same order with plain additions
+                    // (see the counter description near the declarations).
                     if (k_tile_r < k_tiles_r - 4'd1) begin
                         k_tile_r <= k_tile_r + 4'd1;
+                        // A: k term is k*16 (x2 in FP16); B depends on the layout
+                        a_tile_base <= a_tile_base + n16_q;
+                        b_tile_base <= b_tile_base + b_k_stride_q;
                     end else begin
                         k_tile_r <= '0;
                         if (n_tile_r < n_tiles_r - 4'd1) begin
                             n_tile_r <= n_tile_r + 4'd1;
+                            // k index restarts: reload the k = 0 values
+                            b_n_q      <= b_n_q + b_n_stride_q;
+                            b_tile_base <= b_n_q + b_n_stride_q;
+                            c_n_q      <= c_n_q + c_n_stride_q;
+                            c_tile_base <= c_n_q + c_n_stride_q;
+                            a_tile_base <= a_n_q;
                         end else begin
                             n_tile_r <= '0;
                             if (m_tile_r < m_tiles_r - 4'd1) begin
                                 m_tile_r <= m_tile_r + 4'd1;
+                                // k and n indices restart
+                                a_m_q       <= a_m_q + s_k_q;
+                                a_n_q       <= a_m_q + s_k_q;
+                                a_tile_base <= a_m_q + s_k_q;
+                                b_n_q       <= b_m_q;
+                                b_tile_base <= b_m_q;
+                                c_m_q       <= c_m_q + c_m_stride_q;
+                                c_n_q       <= c_m_q + c_m_stride_q;
+                                c_tile_base <= c_m_q + c_m_stride_q;
                             end
                         end
                     end

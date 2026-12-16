@@ -80,6 +80,16 @@ module axi_lite_regs
     output logic [127:0]              uc_wr_data_o,
 
     // -----------------------------------------------------------------------
+    //  GEMM debug SRAM port (TNP-004a)
+    // -----------------------------------------------------------------------
+    output logic [9:0]                gemm_saddr_o,
+    output logic [7:0]                gemm_sdata_o,
+    input  logic [7:0]                gemm_srdata_i,   // SRAM read data, 1 cycle after gemm_srd_o
+    output logic                      gemm_swr_o,      // 1-cycle pulse: write SDATA at SADDR
+    output logic                      gemm_srd_o,      // 1-cycle pulse: read SADDR
+    input  logic                      gemm_srd_ok_i,   // 0 = the read was dropped (GEMM/DMA busy): SRDATA keeps its value
+
+    // -----------------------------------------------------------------------
     //  Graph Mode status inputs (read-only)
     // -----------------------------------------------------------------------
     input  logic [31:0]               graph_status_i,
@@ -113,6 +123,10 @@ module axi_lite_regs
     logic [31:0] reg_ucode_wdata0, reg_ucode_wdata1, reg_ucode_wdata2, reg_ucode_wdata3;
     logic [31:0] reg_ucode_waddr;
     logic        uc_wr_en_r;
+    logic [31:0] reg_gemm_saddr, reg_gemm_sdata, reg_gemm_srdata;
+    logic        gemm_swr_r, gemm_srd_r, gemm_srd_d, gemm_srd_ok_d;
+    logic        gemm_sinc_r, gemm_sinc_d;
+    logic [31:0] gemm_saddr_w, gemm_sdata_w;
 
     // Soft-reset hold counter (holds reset for 4 cycles)
     logic [2:0]  soft_reset_cnt;
@@ -211,6 +225,10 @@ module axi_lite_regs
         return result;
     endfunction
 
+    // Only the low 10 bits of GEMM SADDR and the low 8 bits of SDATA are kept
+    assign gemm_saddr_w = strb_write(reg_gemm_saddr, wr_data, wr_strb);
+    assign gemm_sdata_w = strb_write(reg_gemm_sdata, wr_data, wr_strb);
+
     // =======================================================================
     //  Register write logic
     // =======================================================================
@@ -236,6 +254,11 @@ module axi_lite_regs
             reg_ucode_wdata3   <= 32'd0;
             reg_ucode_waddr    <= 32'd0;
             uc_wr_en_r         <= 1'b0;
+            reg_gemm_saddr     <= 32'd0;
+            reg_gemm_sdata     <= 32'd0;
+            gemm_swr_r         <= 1'b0;
+            gemm_srd_r         <= 1'b0;
+            gemm_sinc_r        <= 1'b0;
             soft_reset_cnt     <= 3'd0;
         end else begin
             // ----------------------------------------------------------
@@ -261,6 +284,15 @@ module axi_lite_regs
             // ----------------------------------------------------------
             // ucode write strobe is a single-cycle pulse; default low
             uc_wr_en_r <= 1'b0;
+            // GEMM SRAM access strobes are single-cycle pulses; default low
+            gemm_swr_r <= 1'b0;
+            gemm_srd_r <= 1'b0;
+            gemm_sinc_r <= 1'b0;
+            // A pending auto-increment lands one cycle after the access pulse,
+            // so the address presented during the pulse is the pre-increment
+            // value.  An explicit SADDR write in the same cycle wins.
+            if (gemm_sinc_d)
+                reg_gemm_saddr <= {22'd0, reg_gemm_saddr[9:0] + 10'd1};
             if (wr_en) begin
                 case (wr_addr[7:0])   // decode lower 8 bits of address
                     REG_CTRL[7:0]: begin
@@ -291,6 +323,19 @@ module axi_lite_regs
                     REG_UCODE_WCMD[7:0]: begin
                         if (wr_strb[0] && wr_data[0])
                             uc_wr_en_r <= 1'b1;
+                    end
+                    REG_GEMM_SADDR[7:0]:    reg_gemm_saddr <= {22'd0, gemm_saddr_w[9:0]};
+                    REG_GEMM_SDATA[7:0]:    reg_gemm_sdata <= {24'd0, gemm_sdata_w[7:0]};
+                    REG_GEMM_SRDATA[7:0]:   ;   // read-only
+                    REG_GEMM_SCTRL[7:0]: begin
+                        // bit0: SRAM write, bit1: SRAM read (skipped when bit0 is set),
+                        // bit2: SADDR increments by one after this access.
+                        if (wr_strb[0]) begin
+                            gemm_swr_r <= wr_data[GEMM_SCTRL_WR];
+                            gemm_srd_r <= wr_data[GEMM_SCTRL_RD] && !wr_data[GEMM_SCTRL_WR];
+                            gemm_sinc_r <= (wr_data[GEMM_SCTRL_WR] || wr_data[GEMM_SCTRL_RD]) &&
+                                           wr_data[GEMM_SCTRL_INC];
+                        end
                     end
                     // REG_GRAPH_STATUS, REG_GRAPH_PC, REG_GRAPH_LAST_OP are read-only
                     default: ;  // unmapped -- silently ignore
@@ -354,6 +399,10 @@ module axi_lite_regs
                     REG_UCODE_WDATA3[7:0]:   s_axil_rdata <= reg_ucode_wdata3;
                     REG_UCODE_WADDR[7:0]:    s_axil_rdata <= reg_ucode_waddr;
                     REG_UCODE_WCMD[7:0]:     s_axil_rdata <= 32'd0;
+                    REG_GEMM_SADDR[7:0]:     s_axil_rdata <= reg_gemm_saddr;
+                    REG_GEMM_SDATA[7:0]:     s_axil_rdata <= reg_gemm_sdata;
+                    REG_GEMM_SRDATA[7:0]:    s_axil_rdata <= {24'd0, reg_gemm_srdata};
+                    REG_GEMM_SCTRL[7:0]:     s_axil_rdata <= 32'd0;   // trigger-only, reads as 0
                     REG_GRAPH_STATUS[7:0]:   s_axil_rdata <= graph_status_i;
                     REG_GRAPH_PC[7:0]:       s_axil_rdata <= graph_pc_i;
                     REG_GRAPH_LAST_OP[7:0]:  s_axil_rdata <= graph_last_op_i;
@@ -364,6 +413,27 @@ module axi_lite_regs
             // De-assert RVALID when master accepts the data
             if (s_axil_rvalid && s_axil_rready)
                 s_axil_rvalid <= 1'b0;
+        end
+    end
+
+    // =======================================================================
+    //  GEMM SRAM read-data capture
+    //  The SRAM registers the address on the cycle gemm_srd_o is high, so the
+    //  data is valid on the following cycle (1-cycle read latency).
+    // =======================================================================
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            gemm_srd_d     <= 1'b0;
+            gemm_srd_ok_d  <= 1'b0;
+            gemm_sinc_d    <= 1'b0;
+            reg_gemm_srdata <= 8'd0;
+        end else begin
+            gemm_srd_d    <= gemm_srd_r;
+            gemm_srd_ok_d <= gemm_srd_ok_i;
+            gemm_sinc_d   <= gemm_sinc_r;
+            // Only capture reads that were accepted by the SRAM arbiter
+            if (gemm_srd_d && gemm_srd_ok_d)
+                reg_gemm_srdata <= {24'd0, gemm_srdata_i};
         end
     end
 
@@ -391,6 +461,12 @@ module axi_lite_regs
     assign uc_wr_addr_o = reg_ucode_waddr[9:0];
     assign uc_wr_data_o = {reg_ucode_wdata3, reg_ucode_wdata2,
                            reg_ucode_wdata1, reg_ucode_wdata0};
+
+    // GEMM debug SRAM port
+    assign gemm_saddr_o  = reg_gemm_saddr[9:0];
+    assign gemm_sdata_o  = reg_gemm_sdata[7:0];
+    assign gemm_swr_o    = gemm_swr_r;
+    assign gemm_srd_o    = gemm_srd_r;
 
     // START is a single-cycle pulse derived from the register bit
     assign start_pulse_o = reg_ctrl[CTRL_START];

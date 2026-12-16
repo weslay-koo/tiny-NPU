@@ -99,6 +99,12 @@ module top
     wire        uc_wr_en;
     wire [9:0]  uc_wr_addr;
     wire [127:0] uc_wr_data;
+    // GEMM debug SRAM port (TNP-004a): host access to the 1 KB GEMM byte SRAM
+    wire        [9:0] gemm_saddr;
+    wire        [7:0] gemm_sdata;
+    wire              gemm_swr;      // 1-cycle pulse: write SDATA at SADDR
+    wire              gemm_srd;      // 1-cycle pulse: read SADDR
+    wire        [7:0] gemm_srdata;   // read data, captured by u_regs one cycle after gemm_srd
 
     // Graph mode status (tied to 0 until graph_top is instantiated)
     logic [31:0] graph_status_w;
@@ -167,6 +173,13 @@ module top
     logic [31:0] dma_wr_int_cmd_addr;
     logic [23:0] dma_wr_int_cmd_len;
     logic [3:0]  dma_wr_int_cmd_tag;
+    // DMA write engine data input (SRAM -> AXI deserializer, see the bridge below)
+    logic                    dma_wr_data_ready;
+    logic                    dma_st_data_valid, dma_st_last_beat;
+    logic [P_AXI_DATA_W-1:0] dma_st_beat;
+    wire  [7:0]              gemm_sram_dout;
+    logic                    gm_busy;        // GEMM engine busy (declared here for dbg_ok)
+    wire                     dbg_ok;         // debug port may access the GEMM SRAM
 
     // Decoded fields from decoder
     logic [15:0] dec_gemm_src0, dec_gemm_src1, dec_gemm_dst;
@@ -250,6 +263,12 @@ module top
         .uc_wr_en_o       (uc_wr_en),
         .uc_wr_addr_o     (uc_wr_addr),
         .uc_wr_data_o     (uc_wr_data),
+        .gemm_saddr_o     (gemm_saddr),
+        .gemm_sdata_o     (gemm_sdata),
+        .gemm_srdata_i    (gemm_srdata),
+        .gemm_swr_o       (gemm_swr),
+        .gemm_srd_o       (gemm_srd),
+        .gemm_srd_ok_i    (dbg_ok),
         .graph_status_i   (graph_status_w),
         .graph_pc_i       (graph_pc_w),
         .graph_last_op_i  (graph_last_op_w),
@@ -324,10 +343,10 @@ module top
         .m_axi_bresp    (m_axi_bresp),
         .m_axi_bvalid   (m_axi_bvalid),
         .m_axi_bready   (m_axi_bready),
-        .data_valid     (1'b0),       // Placeholder: connect when STORE implemented
-        .data_ready     (),
-        .data_in        ({P_AXI_DATA_W{1'b0}}),
-        .data_last      (1'b0),
+        .data_valid     (dma_st_data_valid),
+        .data_ready     (dma_wr_data_ready),
+        .data_in        (dma_st_beat),
+        .data_last      (dma_st_last_beat),
         .busy           (dma_wr_busy),
         .done           (dma_wr_done),
         .error          ()
@@ -389,8 +408,18 @@ module top
     // =========================================================================
     // Microcode Decode & Dispatch
     // =========================================================================
+    // Engines that share the GEMM byte SRAM (GEMM reads A/B and writes C,
+    // DMA_LOAD writes, DMA_STORE reads) must not overlap: the SRAM ports have
+    // no arbitration for concurrent access.  A GEMM command is therefore only
+    // issued when the DMA engine is idle and vice versa; the decoder stalls
+    // (instruction order is preserved) instead of running both at once.
+    localparam logic [NUM_ENGINES-1:0] SRAM_USER_GEMM_BIT = NUM_ENGINES'(1) << ENG_GEMM;
+    localparam logic [NUM_ENGINES-1:0] SRAM_USER_DMA_BIT  = NUM_ENGINES'(1) << ENG_DMA;
+    wire [NUM_ENGINES-1:0] can_issue_dec = can_issue
+        & ~(engine_busy[ENG_DMA]  ? SRAM_USER_GEMM_BIT : '0)
+        & ~(engine_busy[ENG_GEMM] ? SRAM_USER_DMA_BIT  : '0);
     // Pad can_issue to 8 bits: engines 6,7 not present, mark always free
-    assign can_issue_8 = {2'b11, can_issue};
+    assign can_issue_8 = {2'b11, can_issue_dec};
 
     ucode_decode u_decode (
         .clk                (clk),
@@ -538,37 +567,317 @@ module top
         dma_wr_int_cmd_tag = dec_dma_wr_flags[6:3];
     end
 
-    assign dma_rd_data_ready = 1'b1; // Always accept DMA data (placeholder)
+    // =========================================================================
+    // DMA <-> GEMM byte SRAM bridge
+    //
+    // OP_DMA_LOAD  (axi_dma_rd): one 128-bit beat is shifted into the byte
+    //   SRAM at 1 byte per cycle.  dma_rd_data_ready is asserted only in the
+    //   cycle of the last valid byte, so the AXI read engine holds the beat
+    //   and accepts the next one after the whole beat has been stored.
+    // OP_DMA_STORE (axi_dma_wr): bytes are read from the SRAM (1-cycle read
+    //   latency) and assembled into a beat; the beat is held on data_in with
+    //   data_valid until the write engine takes it (data_ready).
+    //
+    // Address/length fields come from the decoder at command issue:
+    //   DMA_LOAD : dst = SRAM byte offset, N = byte count (flags[2:0] selects
+    //              the HBM base register for src0)
+    //   DMA_STORE: src0 = SRAM byte offset, N = byte count (flags[2:0]
+    //              selects the HBM base register for dst)
+    // The SRAM is 1024 bytes: offsets are taken modulo 1024 and a command
+    // must not run past the region it owns.
+    // =========================================================================
+    localparam int DMA_BYTES_PER_BEAT = P_AXI_DATA_W / 8;               // 16
+    localparam int DMA_BEAT_SHIFT     = $clog2(DMA_BYTES_PER_BEAT);     // 4
+
+    // ---- DMA_LOAD: AXI read beat -> SRAM bytes ----------------------------
+    logic        dma_ld_active;
+    logic [9:0]  dma_ld_base;
+    logic [23:0] dma_ld_len, dma_ld_cnt, dma_ld_beats;
+    logic [4:0]  dma_ld_b;
+    wire [23:0]  dma_ld_beat_rem = dma_ld_len - (dma_ld_beats << DMA_BEAT_SHIFT);
+    wire [4:0]   dma_ld_nb       = (dma_ld_beat_rem >= DMA_BYTES_PER_BEAT)
+                                   ? 5'(DMA_BYTES_PER_BEAT) : dma_ld_beat_rem[4:0];
+    wire         dma_ld_beat     = dma_ld_active && dma_rd_data_valid;
+    wire         dma_ld_last_b   = (dma_ld_b == dma_ld_nb - 5'd1);
+    wire        dma_ld_wr_req  = dma_ld_beat;
+    wire [9:0]  dma_ld_wr_addr = dma_ld_base + 10'(dma_ld_cnt[9:0]);
+    wire [7:0]  dma_ld_wr_data = dma_rd_data[dma_ld_b * 8 +: 8];
+
+    assign dma_rd_data_ready = dma_ld_beat && dma_ld_last_b;
+
+    always_ff @(posedge clk or negedge rst_int_n) begin
+        if (!rst_int_n) begin
+            dma_ld_active <= 1'b0;
+            dma_ld_base   <= '0;
+            dma_ld_len    <= '0;
+            dma_ld_cnt    <= '0;
+            dma_ld_beats  <= '0;
+            dma_ld_b      <= '0;
+        end else if (dma_rd_cmd_valid) begin
+            // New command (the read engine accepts it in the same cycle)
+            dma_ld_active <= (dec_dma_rd_len != 16'd0);
+            dma_ld_base   <= dec_dma_rd_dst[9:0];
+            dma_ld_len    <= {8'b0, dec_dma_rd_len};
+            dma_ld_cnt    <= '0;
+            dma_ld_beats  <= '0;
+            dma_ld_b      <= '0;
+        end else if (dma_ld_beat) begin
+            // One SRAM byte per cycle.  The write of the last byte is
+            // requested in the handshake cycle and commits at the next clock
+            // edge, the edge from which the read engine reports done.
+            dma_ld_cnt <= dma_ld_cnt + 24'd1;
+            if (dma_ld_last_b) begin
+                dma_ld_b     <= '0;
+                dma_ld_beats <= dma_ld_beats + 24'd1;
+                if (dma_rd_data_last)
+                    dma_ld_active <= 1'b0;
+            end else begin
+                dma_ld_b <= dma_ld_b + 5'd1;
+            end
+        end
+    end
+
+    // ---- DMA_STORE: SRAM bytes -> AXI write beat -------------------------
+    typedef enum logic [1:0] { DD_IDLE, DD_FILL, DD_SEND } dma_st_state_t;
+    dma_st_state_t           dma_st_state;
+    logic [9:0]              dma_st_base;
+    logic [23:0]             dma_st_len, dma_st_beat_cnt, dma_st_total_beats;
+    logic [4:0]              dma_st_k;          // byte being filled in the beat
+    wire [23:0] dma_st_beat_rem = dma_st_len - (dma_st_beat_cnt << DMA_BEAT_SHIFT);
+    wire [4:0]  dma_st_nb       = (dma_st_beat_rem >= DMA_BYTES_PER_BEAT)
+                                 ? 5'(DMA_BYTES_PER_BEAT) : dma_st_beat_rem[4:0];
+    wire        dma_st_rd_req     = (dma_st_state == DD_FILL) && (dma_st_k < dma_st_nb);
+    wire [9:0]  dma_st_rd_addr    = dma_st_base + 10'(dma_st_beat_cnt[5:0] << DMA_BEAT_SHIFT)
+                                  + 10'(dma_st_k);
+    assign dma_st_data_valid = (dma_st_state == DD_SEND);
+    assign dma_st_last_beat  = (dma_st_beat_cnt == dma_st_total_beats - 24'd1);
+
+    always_ff @(posedge clk or negedge rst_int_n) begin
+        if (!rst_int_n) begin
+            dma_st_state       <= DD_IDLE;
+            dma_st_base        <= '0;
+            dma_st_len         <= '0;
+            dma_st_beat_cnt    <= '0;
+            dma_st_total_beats <= '0;
+            dma_st_k           <= '0;
+            dma_st_beat        <= '0;
+        end else if (dma_wr_cmd_valid) begin
+            // New command; a zero length needs no beat (the write engine
+            // finishes by itself).
+            dma_st_base        <= dec_dma_wr_src[9:0];
+            dma_st_len         <= {8'b0, dec_dma_wr_len};
+            dma_st_beat_cnt    <= '0;
+            dma_st_total_beats <= (dec_dma_wr_len >> DMA_BEAT_SHIFT)
+                                + ((dec_dma_wr_len[DMA_BEAT_SHIFT-1:0] != '0) ? 24'd1 : 24'd0);
+            dma_st_k           <= '0;
+            dma_st_state       <= (dec_dma_wr_len != 16'd0) ? DD_FILL : DD_IDLE;
+        end else begin
+            case (dma_st_state)
+                DD_FILL: begin
+                    // Read k is issued in this cycle; the data of read k-1
+                    // (valid this cycle) is captured in the same cycle.
+                    if (dma_st_k < dma_st_nb) begin
+                        if (dma_st_k != 5'd0)
+                            dma_st_beat[(dma_st_k - 5'd1) * 8 +: 8] <= gemm_sram_dout;
+                        dma_st_k <= dma_st_k + 5'd1;
+                    end else begin
+                        dma_st_beat[(dma_st_nb - 5'd1) * 8 +: 8] <= gemm_sram_dout;
+                        dma_st_state <= DD_SEND;
+                    end
+                end
+                DD_SEND: begin
+                    if (dma_wr_data_ready) begin
+                        dma_st_beat_cnt <= dma_st_beat_cnt + 24'd1;
+                        if (dma_st_beat_cnt == dma_st_total_beats - 24'd1)
+                            dma_st_state <= DD_IDLE;
+                        else begin
+                            dma_st_k     <= '0;
+                            dma_st_state <= DD_FILL;
+                        end
+                    end
+                end
+                default: dma_st_state <= DD_IDLE;
+            endcase
+        end
+    end
+
+    // =========================================================================
+    // GEMM engine: gemm_ctrl + systolic array + 1 KB byte SRAM
+    //   A @0x000 (256 B)   B @0x100 (256 B)   C @0x200 (256 B)   spare 0x300..
+    //
+    // The byte SRAM is written by gemm_ctrl (results) or by the host through
+    // the debug port (REG_GEMM_SADDR / SDATA / SCTRL), and read by gemm_ctrl
+    // (A and B tiles) or by the debug port.  gemm_ctrl has priority on both
+    // ports, and debug writes are dropped while the engine is busy, so the
+    // debug port must only be used while STATUS.busy is clear.
+    // =========================================================================
+    logic                       gm_rd_en, gm_wr_en;
+    logic [9:0]                 gm_rd_addr, gm_wr_addr;
+    logic [7:0]                 gm_rd_data, gm_wr_data;
+    logic                       gm_acc_rd_en, gm_acc_wr_en;
+    logic [7:0]                 gm_acc_rd_addr, gm_acc_wr_addr;
+    logic signed [P_ACC_W-1:0]  gm_acc_rd_data, gm_acc_wr_data;
+    logic                       gm_sa_clear, gm_sa_en, gm_dtype_fp16;
+    logic signed [P_DATA_W-1:0] gm_a_col [ARRAY_M];
+    logic signed [P_DATA_W-1:0] gm_b_row [ARRAY_N];
+    logic signed [15:0]         gm_a_col_fp16 [ARRAY_M];
+    logic signed [15:0]         gm_b_row_fp16 [ARRAY_N];
+    logic signed [P_ACC_W-1:0]  gm_acc [ARRAY_M][ARRAY_N];
+    logic                       gm_done;
+
+    // SRAM port arbitration, priority gemm_ctrl > DMA bridge > debug port.
+    //
+    // The ports are NOT arbitrated for concurrent access.  Engines that share
+    // this SRAM (GEMM, DMA_LOAD, DMA_STORE) are issued one at a time (see
+    // can_issue_dec), so the first two sources are never active together and
+    // the priority only decides who wins if that rule is ever violated.
+    // Debug accesses (REG_GEMM_SADDR / SDATA / SCTRL) are dropped while GEMM
+    // or the DMA bridge is active: a dropped write has no effect and a
+    // dropped read leaves REG_GEMM_SRDATA unchanged.  Use the debug port only
+    // while STATUS.busy is clear.
+    assign dbg_ok = ~gm_busy & ~dma_ld_active & (dma_st_state == DD_IDLE);
+    wire        gemm_dbg_rd   = gemm_srd & dbg_ok;
+    wire        gemm_dbg_wr   = gemm_swr & dbg_ok;
+    wire        gemm_sram_rd_en   = gm_rd_en | dma_st_rd_req | gemm_dbg_rd;
+    wire [9:0]  gemm_sram_rd_addr = gm_rd_en       ? gm_rd_addr
+                                  : dma_st_rd_req ? dma_st_rd_addr
+                                  :                 gemm_saddr;
+    wire        gemm_sram_wr_en   = gm_wr_en | dma_ld_wr_req | gemm_dbg_wr;
+    wire [9:0]  gemm_sram_wr_addr = gm_wr_en       ? gm_wr_addr
+                                  : dma_ld_wr_req ? dma_ld_wr_addr
+                                  :                 gemm_saddr;
+    wire [7:0]  gemm_sram_wr_data = gm_wr_en       ? gm_wr_data
+                                  : dma_ld_wr_req ? dma_ld_wr_data
+                                  :                 gemm_sdata;
+    // Write port register stage: the DMA byte mux and the debug data register
+    // end at a flip-flop instead of the SRAM data pin.  A write requested in
+    // cycle T is committed at the end of cycle T.
+    logic       sram_we_q;
+    logic [9:0] sram_addr_q;
+    logic [7:0] sram_din_q;
+    always_ff @(posedge clk or negedge rst_int_n) begin
+        if (!rst_int_n) begin
+            sram_we_q   <= 1'b0;
+            sram_addr_q <= '0;
+            sram_din_q  <= '0;
+        end else begin
+            sram_we_q   <= gemm_sram_wr_en;
+            sram_addr_q <= gemm_sram_wr_addr;
+            sram_din_q  <= gemm_sram_wr_data;
+        end
+    end
+
+    assign gm_rd_data  = gemm_sram_dout;   // gemm_ctrl samples one cycle after gm_rd_en
+    assign gemm_srdata = gemm_sram_dout;   // u_regs captures one cycle after gemm_srd
+
+    sram_dp #(
+        .DEPTH (1024),
+        .WIDTH (8)
+    ) u_gemm_sram (
+        .clk    (clk),
+        .en_a   (gemm_sram_rd_en),
+        .we_a   (1'b0),
+        .addr_a (gemm_sram_rd_addr),
+        .din_a  (8'd0),
+        .dout_a (gemm_sram_dout),
+        .en_b   (sram_we_q),
+        .we_b   (sram_we_q),
+        .addr_b (sram_addr_q),
+        .din_b  (sram_din_q),
+        .dout_b ()
+    );
+
+    // ACC SRAM: int32 partial sums across K tiles (used when K > 16)
+    sram_dp #(
+        .DEPTH (256),
+        .WIDTH (32)
+    ) u_gemm_acc_sram (
+        .clk    (clk),
+        .en_a   (gm_acc_rd_en),
+        .we_a   (1'b0),
+        .addr_a (gm_acc_rd_addr),
+        .din_a  (32'd0),
+        .dout_a (gm_acc_rd_data),
+        .en_b   (gm_acc_wr_en),
+        .we_b   (gm_acc_wr_en),
+        .addr_b (gm_acc_wr_addr),
+        .din_b  (gm_acc_wr_data),
+        .dout_b ()
+    );
+
+    gemm_ctrl #(
+        .ARRAY_M     (ARRAY_M),
+        .ARRAY_N     (ARRAY_N),
+        .DATA_W      (P_DATA_W),
+        .ACC_W       (P_ACC_W),
+        .SRAM_ADDR_W (10)
+    ) u_gemm_ctrl (
+        .clk            (clk),
+        .rst_n          (rst_int_n),
+        .cmd_valid      (gemm_cmd_valid),
+        .cmd_src0       (dec_gemm_src0),
+        .cmd_src1       (dec_gemm_src1),
+        .cmd_dst        (dec_gemm_dst),
+        .cmd_M          (dec_gemm_m),
+        .cmd_N          (dec_gemm_n),
+        .cmd_K          (dec_gemm_k),
+        .cmd_flags      (dec_gemm_flags),
+        .cmd_imm        (16'd0),        // requantization is off while flags.REQUANT = 0
+        .cmd_dtype      (1'b0),         // INT8
+        .sram_rd_en     (gm_rd_en),
+        .sram_rd_addr   (gm_rd_addr),
+        .sram_rd_data   (gm_rd_data),
+        .sram_wr_en     (gm_wr_en),
+        .sram_wr_addr   (gm_wr_addr),
+        .sram_wr_data   (gm_wr_data),
+        .acc_rd_en      (gm_acc_rd_en),
+        .acc_rd_addr    (gm_acc_rd_addr),
+        .acc_rd_data    (gm_acc_rd_data),
+        .acc_wr_en      (gm_acc_wr_en),
+        .acc_wr_addr    (gm_acc_wr_addr),
+        .acc_wr_data    (gm_acc_wr_data),
+        .sa_clear       (gm_sa_clear),
+        .sa_en          (gm_sa_en),
+        .sa_a_col       (gm_a_col),
+        .sa_b_row       (gm_b_row),
+        .sa_acc         (gm_acc),
+        .dtype_fp16     (gm_dtype_fp16),
+        .sa_a_col_fp16  (gm_a_col_fp16),
+        .sa_b_row_fp16  (gm_b_row_fp16),
+        .busy           (gm_busy),
+        .done           (gm_done),
+        .dbg_c_base     ()
+    );
+
+    // Systolic array: A flows east, B flows south.  dtype_fp16 and both FP16
+    // vectors are driven by gemm_ctrl on purpose: with dtype_fp16 left
+    // undriven the array selects the FP16 MACs and every INT8 result is 0.
+    systolic_array #(
+        .M      (ARRAY_M),
+        .N      (ARRAY_N),
+        .DATA_W (P_DATA_W),
+        .ACC_W  (P_ACC_W)
+    ) u_systolic (
+        .clk          (clk),
+        .rst_n        (rst_int_n),
+        .clear_acc    (gm_sa_clear),
+        .en           (gm_sa_en),
+        .dtype_fp16   (gm_dtype_fp16),
+        .a_col        (gm_a_col),
+        .b_row        (gm_b_row),
+        .a_col_fp16   (gm_a_col_fp16),
+        .b_row_fp16   (gm_b_row_fp16),
+        .acc_out      (gm_acc),
+        .acc_valid    ()
+    );
+
+    // gemm_ctrl pulses done for one cycle in ST_DONE
+    assign gemm_done = gm_done;
 
     // =========================================================================
     // Engine stubs: placeholder done signals for engines not yet fully wired
     // Full wiring requires SRAM arbitration (future enhancement)
     // =========================================================================
-
-    // GEMM: generate done pulse one cycle after cmd_valid
-    // In full implementation, gemm_ctrl drives the systolic array
-    logic gemm_busy_r;
-    logic [15:0] gemm_timer;
-    always_ff @(posedge clk or negedge rst_int_n) begin
-        if (!rst_int_n) begin
-            gemm_busy_r <= 1'b0;
-            gemm_timer  <= '0;
-            gemm_done   <= 1'b0;
-        end else begin
-            gemm_done <= 1'b0;
-            if (gemm_cmd_valid && !gemm_busy_r) begin
-                gemm_busy_r <= 1'b1;
-                gemm_timer  <= 16'd10; // Simulated latency
-            end else if (gemm_busy_r) begin
-                if (gemm_timer == 0) begin
-                    gemm_busy_r <= 1'b0;
-                    gemm_done   <= 1'b1;
-                end else begin
-                    gemm_timer <= gemm_timer - 1;
-                end
-            end
-        end
-    end
 
     // Softmax engine done stub
     logic softmax_busy_r;

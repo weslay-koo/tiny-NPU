@@ -25,6 +25,7 @@ SV_PKG := \
     $(RTL_DIR)/pkg/npu_pkg.sv \
     $(RTL_DIR)/pkg/isa_pkg.sv \
     $(RTL_DIR)/pkg/fixed_pkg.sv \
+    $(RTL_DIR)/graph/fp16_utils.sv \
     $(RTL_DIR)/bus/axi_types.sv
 
 SV_SRC := \
@@ -40,6 +41,7 @@ SV_SRC := \
     $(RTL_DIR)/ctrl/ucode_fetch.sv \
     $(RTL_DIR)/ctrl/ucode_decode.sv \
     $(RTL_DIR)/gemm/mac_int8.sv \
+    $(RTL_DIR)/gemm/mac_fp16.sv \
     $(RTL_DIR)/gemm/pe.sv \
     $(RTL_DIR)/gemm/systolic_array.sv \
     $(RTL_DIR)/gemm/gemm_ctrl.sv \
