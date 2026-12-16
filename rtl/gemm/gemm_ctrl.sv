@@ -203,7 +203,15 @@ module gemm_ctrl
     // Registered array controls: asserted for exactly the cycles spent in
     // ST_STREAM / ST_CLEAR, without decoding the state register on a
     // high-fanout net.
-    logic                     sa_en_q, sa_clear_q;
+    // Fanout limits.  sa_en_q drives every PE of the array (about 1500
+    // loads through sa_en); sa_clear_q feeds the per-MAC clear registers.
+    // With a single driving register the far PEs saw a 2.7 ns route, which
+    // made this the worst setup family of the 004b bitstream (+0.003 ns).
+    // The attribute only makes synthesis place register copies next to their
+    // loads (64 loads per copy); the enable keeps its cycle relative to the
+    // stream data.
+    (* max_fanout = 64 *) logic sa_en_q;
+    (* max_fanout = 64 *) logic sa_clear_q;
 
     // Registered stream vectors (one cycle ahead of stream_cnt): the inputs
     // of the first PE row/column feed the DSP multipliers directly, so they
