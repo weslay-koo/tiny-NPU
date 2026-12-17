@@ -23,7 +23,10 @@ module sram_dp #(
     output logic [WIDTH-1:0]   dout_b
 );
 
-    (* ram_style = "block" *) logic [WIDTH-1:0] mem [0:DEPTH-1];
+    // Long BRAM cascade chains put ~0.3 ns per stage on the read data path
+    // (a 64 KB x 8 memory would chain 16 RAMB36); limit the chain so the
+    // tool builds several short chains and selects the output in fabric.
+    (* ram_style = "block", cascade_height = 2 *) logic [WIDTH-1:0] mem [0:DEPTH-1];
 
     // Port A: write-first
     always_ff @(posedge clk) begin

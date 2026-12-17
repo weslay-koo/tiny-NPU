@@ -100,7 +100,7 @@ module top
     wire [9:0]  uc_wr_addr;
     wire [127:0] uc_wr_data;
     // GEMM debug SRAM port (TNP-004a): host access to the 1 KB GEMM byte SRAM
-    wire        [9:0] gemm_saddr;
+    wire        [15:0] gemm_saddr;      // byte address in the 64 KB data SRAM
     wire        [7:0] gemm_sdata;
     wire              gemm_swr;      // 1-cycle pulse: write SDATA at SADDR
     wire              gemm_srd;      // 1-cycle pulse: read SADDR
@@ -693,7 +693,7 @@ module top
 
     // ---- DMA_LOAD: AXI read beat -> SRAM bytes ----------------------------
     logic        dma_ld_active;
-    logic [9:0]  dma_ld_base;
+    logic [15:0] dma_ld_base;
     logic [23:0] dma_ld_len, dma_ld_cnt, dma_ld_beats;
     logic [4:0]  dma_ld_b;
     wire [23:0]  dma_ld_beat_rem = dma_ld_len - (dma_ld_beats << DMA_BEAT_SHIFT);
@@ -702,7 +702,7 @@ module top
     wire         dma_ld_beat     = dma_ld_active && dma_rd_data_valid && !rd_to_loader;
     wire         dma_ld_last_b   = (dma_ld_b == dma_ld_nb - 5'd1);
     wire        dma_ld_wr_req  = dma_ld_beat;
-    wire [9:0]  dma_ld_wr_addr = dma_ld_base + 10'(dma_ld_cnt[9:0]);
+    wire [15:0] dma_ld_wr_addr = dma_ld_base + 16'(dma_ld_cnt[15:0]);
     wire [7:0]  dma_ld_wr_data = dma_rd_data[dma_ld_b * 8 +: 8];
 
     // The loader accepts beats itself (gl_accept); it never runs together
@@ -721,7 +721,7 @@ module top
         end else if (dma_ld_cmd_valid) begin
             // New command (the read engine accepts it in the same cycle)
             dma_ld_active <= (dma_ld_cmd_len != 16'd0);
-            dma_ld_base   <= dma_ld_cmd_dst[9:0];
+            dma_ld_base   <= dma_ld_cmd_dst[15:0];
             dma_ld_len    <= {8'b0, dma_ld_cmd_len};
             dma_ld_cnt    <= '0;
             dma_ld_beats  <= '0;
@@ -745,15 +745,33 @@ module top
     // ---- DMA_STORE: SRAM bytes -> AXI write beat -------------------------
     typedef enum logic [1:0] { DD_IDLE, DD_FILL, DD_SEND } dma_st_state_t;
     dma_st_state_t           dma_st_state;
-    logic [9:0]              dma_st_base;
+    logic [15:0]             dma_st_base;
     logic [23:0]             dma_st_len, dma_st_beat_cnt, dma_st_total_beats;
     logic [4:0]              dma_st_k;          // byte being filled in the beat
+    logic [2:0]              dma_st_c;          // trailing capture cycles of a beat
     wire [23:0] dma_st_beat_rem = dma_st_len - (dma_st_beat_cnt << DMA_BEAT_SHIFT);
     wire [4:0]  dma_st_nb       = (dma_st_beat_rem >= DMA_BYTES_PER_BEAT)
                                  ? 5'(DMA_BYTES_PER_BEAT) : dma_st_beat_rem[4:0];
-    wire        dma_st_rd_req     = (dma_st_state == DD_FILL) && (dma_st_k < dma_st_nb);
-    wire [9:0]  dma_st_rd_addr    = dma_st_base + 10'(dma_st_beat_cnt[5:0] << DMA_BEAT_SHIFT)
-                                  + 10'(dma_st_k);
+    // The read request is registered before it drives the SRAM port: the
+    // request for byte k is latched in the cycle DD_FILL issues it, the SRAM
+    // sees it one cycle later and the data arrives in the cycle the next
+    // byte is issued, where DD_FILL captures it.  Throughput stays one byte
+    // per cycle; the long combinational path from the DMA store registers
+    // into the 16 BRAM address/enable pins is cut.
+    logic        dma_st_rd_en_q;
+    logic [15:0] dma_st_rd_addr_q;
+    wire         dma_st_rd_issue = (dma_st_state == DD_FILL) && (dma_st_k < dma_st_nb);
+    wire [15:0]  dma_st_rd_addr  = dma_st_base + 16'(dma_st_beat_cnt[11:0] << DMA_BEAT_SHIFT)
+                                  + 16'(dma_st_k);
+    always_ff @(posedge clk or negedge rst_int_n) begin
+        if (!rst_int_n) begin
+            dma_st_rd_en_q   <= 1'b0;
+            dma_st_rd_addr_q <= '0;
+        end else begin
+            dma_st_rd_en_q   <= dma_st_rd_issue;
+            dma_st_rd_addr_q <= dma_st_rd_addr;
+        end
+    end
     assign dma_st_data_valid = (dma_st_state == DD_SEND);
     assign dma_st_last_beat  = (dma_st_beat_cnt == dma_st_total_beats - 24'd1);
 
@@ -765,28 +783,36 @@ module top
             dma_st_beat_cnt    <= '0;
             dma_st_total_beats <= '0;
             dma_st_k           <= '0;
+            dma_st_c           <= '0;
             dma_st_beat        <= '0;
         end else if (dma_st_cmd_valid) begin
             // New command; a zero length needs no beat (the write engine
             // finishes by itself).
-            dma_st_base        <= dma_st_cmd_src[9:0];
+            dma_st_base        <= dma_st_cmd_src[15:0];
             dma_st_len         <= {8'b0, dma_st_cmd_len};
             dma_st_beat_cnt    <= '0;
             dma_st_total_beats <= (dma_st_cmd_len >> DMA_BEAT_SHIFT)
                                 + ((dma_st_cmd_len[DMA_BEAT_SHIFT-1:0] != '0) ? 24'd1 : 24'd0);
             dma_st_k           <= '0;
+            dma_st_c           <= '0;
             dma_st_state       <= (dma_st_cmd_len != 16'd0) ? DD_FILL : DD_IDLE;
         end else begin
             case (dma_st_state)
                 DD_FILL: begin
-                    // Read k is issued in this cycle; the data of read k-1
-                    // (valid this cycle) is captured in the same cycle.
+                    // The request for byte k is registered in this cycle, the
+                    // SRAM sees it next cycle and its data is valid two cycles
+                    // after issue: while byte k is issued, byte k-2 is captured.
+                    // Two more cycles at the end capture the last two bytes, so
+                    // a beat takes nb + 2 cycles instead of nb + 1.
                     if (dma_st_k < dma_st_nb) begin
-                        if (dma_st_k != 5'd0)
-                            dma_st_beat[(dma_st_k - 5'd1) * 8 +: 8] <= gemm_sram_dout;
+                        if (dma_st_k >= 5'd2)
+                            dma_st_beat[(dma_st_k - 5'd2) * 8 +: 8] <= gemm_sram_dout;
                         dma_st_k <= dma_st_k + 5'd1;
+                    end else if (dma_st_c < 5'd2) begin
+                        if (dma_st_nb >= 5'd2 || dma_st_c == 5'd1)
+                            dma_st_beat[(dma_st_nb - 5'd2 + dma_st_c) * 8 +: 8] <= gemm_sram_dout;
+                        dma_st_c <= dma_st_c + 5'd1;
                     end else begin
-                        dma_st_beat[(dma_st_nb - 5'd1) * 8 +: 8] <= gemm_sram_dout;
                         dma_st_state <= DD_SEND;
                     end
                 end
@@ -797,6 +823,7 @@ module top
                             dma_st_state <= DD_IDLE;
                         else begin
                             dma_st_k     <= '0;
+                            dma_st_c     <= '0;
                             dma_st_state <= DD_FILL;
                         end
                     end
@@ -807,7 +834,7 @@ module top
     end
 
     // =========================================================================
-    // GEMM engine: gemm_ctrl + systolic array + 1 KB byte SRAM
+    // GEMM engine: gemm_ctrl + systolic array + 64 KB byte SRAM
     //   A @0x000 (256 B)   B @0x100 (256 B)   C @0x200 (256 B)   spare 0x300..
     //
     // The byte SRAM is written by gemm_ctrl (results) or by the host through
@@ -817,7 +844,7 @@ module top
     // debug port must only be used while STATUS.busy is clear.
     // =========================================================================
     logic                       gm_rd_en, gm_wr_en;
-    logic [9:0]                 gm_rd_addr, gm_wr_addr;
+    logic [15:0]                gm_rd_addr, gm_wr_addr;
     logic [7:0]                 gm_rd_data, gm_wr_data;
     logic                       gm_acc_rd_en, gm_acc_wr_en;
     logic [7:0]                 gm_acc_rd_addr, gm_acc_wr_addr;
@@ -853,15 +880,15 @@ module top
     assign dbg_ok = ~gm_busy & ~dma_ld_active & (dma_st_state == DD_IDLE) & ~graph_mode;
     wire        gemm_dbg_rd   = gemm_srd & dbg_ok;
     wire        gemm_dbg_wr   = gemm_swr & dbg_ok;
-    wire        gemm_sram_rd_en   = gm_rd_en | dma_st_rd_req | gp_ew_rd_en | gemm_dbg_rd;
-    wire [9:0]  gemm_sram_rd_addr = gm_rd_en       ? gm_rd_addr
-                                  : dma_st_rd_req ? dma_st_rd_addr
-                                  : gp_ew_rd_en   ? gp_ew_rd_addr[9:0]
+    wire        gemm_sram_rd_en   = gm_rd_en | dma_st_rd_en_q | gp_ew_rd_en | gemm_dbg_rd;
+    wire [15:0] gemm_sram_rd_addr = gm_rd_en       ? gm_rd_addr
+                                  : dma_st_rd_en_q ? dma_st_rd_addr_q
+                                  : gp_ew_rd_en   ? gp_ew_rd_addr
                                   :                 gemm_saddr;
     wire        gemm_sram_wr_en   = gm_wr_en | dma_ld_wr_req | gp_ew_wr_en | gemm_dbg_wr;
-    wire [9:0]  gemm_sram_wr_addr = gm_wr_en       ? gm_wr_addr
+    wire [15:0] gemm_sram_wr_addr = gm_wr_en       ? gm_wr_addr
                                   : dma_ld_wr_req ? dma_ld_wr_addr
-                                  : gp_ew_wr_en   ? gp_ew_wr_addr[9:0]
+                                  : gp_ew_wr_en   ? gp_ew_wr_addr
                                   :                 gemm_saddr;
     wire [7:0]  gemm_sram_wr_data = gm_wr_en       ? gm_wr_data
                                   : dma_ld_wr_req ? dma_ld_wr_data
@@ -871,7 +898,7 @@ module top
     // end at a flip-flop instead of the SRAM data pin.  A write requested in
     // cycle T is committed at the end of cycle T.
     logic       sram_we_q;
-    logic [9:0] sram_addr_q;
+    logic [15:0] sram_addr_q;
     logic [7:0] sram_din_q;
     always_ff @(posedge clk or negedge rst_int_n) begin
         if (!rst_int_n) begin
@@ -888,8 +915,10 @@ module top
     assign gm_rd_data  = gemm_sram_dout;   // gemm_ctrl samples one cycle after gm_rd_en
     assign gemm_srdata = gemm_sram_dout;   // u_regs captures one cycle after gemm_srd
 
+    // 64 KB byte SRAM: the only on-chip data memory (A/B/C tiles of GEMM,
+    // DMA_LOAD/STORE targets, graph tensors).  16-bit byte addresses.
     sram_dp #(
-        .DEPTH (1024),
+        .DEPTH (65536),
         .WIDTH (8)
     ) u_gemm_sram (
         .clk    (clk),
@@ -928,7 +957,7 @@ module top
         .ARRAY_N     (ARRAY_N),
         .DATA_W      (P_DATA_W),
         .ACC_W       (P_ACC_W),
-        .SRAM_ADDR_W (10)
+        .SRAM_ADDR_W (16)
     ) u_gemm_ctrl (
         .clk            (clk),
         .rst_n          (rst_int_n),

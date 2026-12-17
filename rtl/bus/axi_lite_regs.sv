@@ -101,7 +101,7 @@ module axi_lite_regs
     // -----------------------------------------------------------------------
     //  GEMM debug SRAM port (TNP-004a)
     // -----------------------------------------------------------------------
-    output logic [9:0]                gemm_saddr_o,
+    output logic [15:0]               gemm_saddr_o,
     output logic [7:0]                gemm_sdata_o,
     input  logic [7:0]                gemm_srdata_i,   // SRAM read data, 1 cycle after gemm_srd_o
     output logic                      gemm_swr_o,      // 1-cycle pulse: write SDATA at SADDR
@@ -316,7 +316,7 @@ module axi_lite_regs
             // so the address presented during the pulse is the pre-increment
             // value.  An explicit SADDR write in the same cycle wins.
             if (gemm_sinc_d)
-                reg_gemm_saddr <= {22'd0, reg_gemm_saddr[9:0] + 10'd1};
+                reg_gemm_saddr <= {16'd0, reg_gemm_saddr[15:0] + 16'd1};
             if (wr_en) begin
                 case (wr_addr[7:0])   // decode lower 8 bits of address
                     REG_CTRL[7:0]: begin
@@ -352,7 +352,7 @@ module axi_lite_regs
                         if (wr_strb[0] && wr_data[0])
                             uc_wr_en_r <= 1'b1;
                     end
-                    REG_GEMM_SADDR[7:0]:    reg_gemm_saddr <= {22'd0, gemm_saddr_w[9:0]};
+                    REG_GEMM_SADDR[7:0]:    reg_gemm_saddr <= {16'd0, gemm_saddr_w[15:0]};
                     REG_GEMM_SDATA[7:0]:    reg_gemm_sdata <= {24'd0, gemm_sdata_w[7:0]};
                     REG_GEMM_SRDATA[7:0]:   ;   // read-only
                     REG_GEMM_SCTRL[7:0]: begin
@@ -513,7 +513,7 @@ module axi_lite_regs
                            reg_ucode_wdata1, reg_ucode_wdata0};
 
     // GEMM debug SRAM port
-    assign gemm_saddr_o  = reg_gemm_saddr[9:0];
+    assign gemm_saddr_o  = reg_gemm_saddr[15:0];
     assign gemm_sdata_o  = reg_gemm_sdata[7:0];
     assign gemm_swr_o    = gemm_swr_r;
     assign gemm_srd_o    = gemm_srd_r;

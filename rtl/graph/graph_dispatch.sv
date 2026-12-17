@@ -216,7 +216,7 @@ module graph_dispatch
     // =========================================================================
     // FSM states
     // =========================================================================
-    typedef enum logic [4:0] {
+    typedef enum logic [5:0] {
         GD_IDLE,
         GD_FETCH_WAIT,
         GD_DECODE,
@@ -251,7 +251,11 @@ module graph_dispatch
     // into ew_val_b one cycle after the read; the compute/write state then
     // works from that flip-flop instead of from the BRAM output pin.
     GD_EXEC_EW_RD_B2,
-    GD_EXEC_RELU_RD2
+    GD_EXEC_RELU_RD2,
+    // Write states: the computed byte and its address are registered first,
+    // so the SRAM write data never comes straight from the adder.
+    GD_EXEC_EW_WRITE,
+    GD_EXEC_RELU_WRITE
     } gd_state_t;
 
     gd_state_t state, state_next;
@@ -264,8 +268,36 @@ module graph_dispatch
 
     // Element-wise loop state
     logic [15:0] ew_idx;
+
+    // Element-wise op on two int8 bytes with int8 saturation (see the opcodes)
+    function automatic logic [7:0] ew_compute(
+        input logic [7:0] op,
+        input logic [7:0] a,
+        input logic [7:0] b
+    );
+        automatic logic signed [15:0] a_ext = {{8{a[7]}}, a};
+        automatic logic signed [15:0] b_ext = {{8{b[7]}}, b};
+        automatic logic signed [15:0] result;
+        case (op)
+            OP_G_EW_ADD: result = a_ext + b_ext;
+            OP_G_EW_MUL: result = (a_ext * b_ext) >>> 7;
+            OP_G_EW_SUB: result = a_ext - b_ext;
+            OP_G_EW_MIN: result = (a_ext < b_ext) ? a_ext : b_ext;
+            OP_G_EW_MAX: result = (a_ext > b_ext) ? a_ext : b_ext;
+            default:     result = a_ext;
+        endcase
+        if (result > 16'sd127)
+            return 8'sd127;
+        else if (result < -16'sd128)
+            return -8'sd128;
+        else
+            return result[7:0];
+    endfunction
     logic [15:0] ew_count;
     logic [7:0]  ew_val_a;
+    logic [7:0]  ew_result_q;            // computed byte, registered before the SRAM write
+    logic [SRAM0_AW-1:0] ew_wr_addr_q;   // its address
+    logic        ew_last_q;              // the byte being written is the last of the op
     logic [7:0]  ew_val_b;
 
     // Which engine we're waiting on
@@ -441,8 +473,12 @@ module graph_dispatch
             GD_EXEC_EW_RD_B:  state_next = GD_EXEC_EW_RD_B2;   // A is valid here, capture it
             GD_EXEC_EW_RD_B2:  state_next = GD_EXEC_EW_COMPUTE;  // B is valid here, capture it
 
-            GD_EXEC_EW_COMPUTE: begin
-                if (ew_idx >= ew_count - 16'd1)
+            GD_EXEC_EW_COMPUTE: state_next = GD_EXEC_EW_WRITE;
+
+            GD_EXEC_EW_WRITE: begin
+                // ew_idx was incremented in COMPUTE: the flag says whether
+                // the byte just written was the last one
+                if (ew_last_q)
                     state_next = GD_NEXT;
                 else
                     state_next = GD_EXEC_EW_RD_A;
@@ -458,8 +494,10 @@ module graph_dispatch
             GD_EXEC_RELU_RD:  state_next = GD_EXEC_RELU_RD2;   // data valid here
             GD_EXEC_RELU_RD2: state_next = GD_EXEC_RELU_WR;     // captured, write next
 
-            GD_EXEC_RELU_WR: begin
-                if (ew_idx >= ew_count - 16'd1)
+            GD_EXEC_RELU_WR:  state_next = GD_EXEC_RELU_WRITE;   // result registered here
+
+            GD_EXEC_RELU_WRITE: begin
+                if (ew_last_q)
                     state_next = GD_NEXT;
                 else
                     state_next = GD_EXEC_RELU_RD;
@@ -798,27 +836,9 @@ module graph_dispatch
 
             // Element-wise compute + write
             GD_EXEC_EW_COMPUTE: begin
-                ew_wr_en   = 1'b1;
+                // address for the registered write (GD_EXEC_EW_WRITE); the
+                // result itself is computed only into the ew_result_q register
                 ew_wr_addr = r_td2.sram_addr[SRAM0_AW-1:0] + ew_idx[SRAM0_AW-1:0];
-                begin
-                    automatic logic signed [15:0] a_ext = {{8{ew_val_a[7]}}, ew_val_a};
-                    automatic logic signed [15:0] b_ext = {{8{ew_val_b[7]}}, ew_val_b};
-                    automatic logic signed [15:0] result;
-                    case (r_instr.opcode)
-                        OP_G_EW_ADD: result = a_ext + b_ext;
-                        OP_G_EW_MUL: result = (a_ext * b_ext) >>> 7;
-                        OP_G_EW_SUB: result = a_ext - b_ext;
-                        OP_G_EW_MIN: result = (a_ext < b_ext) ? a_ext : b_ext;
-                        OP_G_EW_MAX: result = (a_ext > b_ext) ? a_ext : b_ext;
-                        default:     result = a_ext;
-                    endcase
-                    if (result > 16'sd127)
-                        ew_wr_data = 8'sd127;
-                    else if (result < -16'sd128)
-                        ew_wr_data = -8'sd128;
-                    else
-                        ew_wr_data = result[7:0];
-                end
             end
 
             // RELU read
@@ -829,9 +849,14 @@ module graph_dispatch
 
             // RELU write
             GD_EXEC_RELU_WR: begin
-                ew_wr_en   = 1'b1;
+                // address for the registered write (GD_EXEC_RELU_WRITE)
                 ew_wr_addr = r_td2.sram_addr[SRAM0_AW-1:0] + ew_idx[SRAM0_AW-1:0];
-                ew_wr_data = ew_val_b[7] ? 8'd0 : ew_val_b;
+            end
+
+            GD_EXEC_EW_WRITE, GD_EXEC_RELU_WRITE: begin
+                ew_wr_en   = 1'b1;
+                ew_wr_addr = ew_wr_addr_q;
+                ew_wr_data = ew_result_q;
             end
 
             GD_DONE: begin
@@ -857,6 +882,9 @@ module graph_dispatch
             ew_count    <= '0;
             ew_val_a    <= '0;
             ew_val_b    <= '0;
+            ew_result_q  <= '0;
+            ew_wr_addr_q <= '0;
+            ew_last_q    <= 1'b0;
             wait_target <= WAIT_NONE;
             error_code  <= GERR_NONE;
             dbg_pc      <= '0;
@@ -971,8 +999,8 @@ module graph_dispatch
             end
             // EW cycles
             if (state inside {GD_EXEC_EW_INIT, GD_EXEC_EW_RD_A, GD_EXEC_EW_RD_B,
-                              GD_EXEC_EW_COMPUTE, GD_EXEC_RELU_INIT, GD_EXEC_RELU_RD,
-                              GD_EXEC_RELU_WR})
+                              GD_EXEC_EW_COMPUTE, GD_EXEC_EW_WRITE, GD_EXEC_RELU_INIT, GD_EXEC_RELU_RD,
+                              GD_EXEC_RELU_RD2, GD_EXEC_RELU_WR, GD_EXEC_RELU_WRITE})
                 perf_ew_cycles <= perf_ew_cycles + 32'd1;
             // Overlap cycles: DMA and GEMM both in-flight simultaneously
             if (dma_in_flight && gemm_in_flight)
@@ -1189,7 +1217,10 @@ module graph_dispatch
                 end
 
                 GD_EXEC_EW_COMPUTE: begin
-                    ew_idx <= ew_idx + 16'd1;
+                    ew_result_q  <= ew_compute(r_instr.opcode, ew_val_a, ew_val_b);
+                    ew_wr_addr_q <= ew_wr_addr;
+                    ew_last_q    <= (ew_idx >= ew_count - 16'd1);
+                    ew_idx       <= ew_idx + 16'd1;
                 end
 
                 GD_EXEC_RELU_INIT: begin
@@ -1206,8 +1237,10 @@ module graph_dispatch
                 end
 
                 GD_EXEC_RELU_WR: begin
-                    ew_val_a <= ew_rd_data;
-                    ew_idx   <= ew_idx + 16'd1;
+                    ew_result_q  <= ew_val_b[7] ? 8'd0 : ew_val_b;
+                    ew_wr_addr_q <= ew_wr_addr;
+                    ew_last_q    <= (ew_idx >= ew_count - 16'd1);
+                    ew_idx       <= ew_idx + 16'd1;
                 end
 
                 GD_WAIT_DONE: begin

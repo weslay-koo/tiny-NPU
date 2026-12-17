@@ -122,7 +122,7 @@ module gemm_ctrl
     //   a = src0 + m*S_K + k*N16          (S_K = 16*K, x2 in FP16)
     //   b = src1 + n*S_K + k*N16          (B transposed)
     //     = src1 + k*S_N + n*N16          (S_N = 16*N, x2 in FP16)
-    //   c = dst + m*S_N + n*N16           (FP16 only; INT8 keeps c = dst)
+    //   c = dst + m*S_N + n*N16           (S_N = 16*N, N16 = 16; x2 in FP16)
     // N16 is 16 in INT8 mode and 32 in FP16 mode.  a_m/a_n (b_m/b_n, c_m/c_n)
     // hold the value for the current m index (n index); *_tile_base holds the
     // value for the current k index.
@@ -132,8 +132,8 @@ module gemm_ctrl
     logic [15:0] n16_q;           // 16         (32 in FP16)
     logic [15:0] b_k_stride_q;    // B step per k index
     logic [15:0] b_n_stride_q;    // B step per n index
-    logic [15:0] c_m_stride_q;    // C step per m index (0 in INT8: c stays r_dst)
-    logic [15:0] c_n_stride_q;    // C step per n index (0 in INT8)
+    logic [15:0] c_m_stride_q;    // C step per m index: 16 rows * N bytes (x2 in FP16)
+    logic [15:0] c_n_stride_q;    // C step per n index: 16 columns (32 bytes in FP16)
     // Store address: row offset register replaces store_row * r_N
     logic [15:0] st_row_off_q;    // store_row * C row stride
 
@@ -678,9 +678,14 @@ module gemm_ctrl
                                                  : (r_dtype ? {r_N[10:0], 5'b0} : {r_N[11:0], 4'b0});
                     b_n_stride_q <= r_transpose_b ? (r_dtype ? {r_K[10:0], 5'b0} : {r_K[11:0], 4'b0})
                                                  : (r_dtype ? 16'd32 : 16'd16);
-                    // INT8 output tiles stay at r_dst (see ST_TILE_SETUP)
-                    c_m_stride_q <= r_dtype ? {r_N[10:0], 5'b0} : 16'd0;
-                    c_n_stride_q <= r_dtype ? 16'd32 : 16'd0;
+                    // Output tile steps, as shifts of the command registers.
+                    // INT8: 16 rows * N bytes per m tile, 16 bytes per n tile.
+                    // FP16: twice that (2 bytes per element).  The strides are
+                    // only added to running counters in ST_TILE_NEXT, never
+                    // used in a multiply-into-sum expression (TNP-003 found a
+                    // Vivado 2023.2 synthesis defect in that form).
+                    c_m_stride_q <= r_dtype ? {r_N[10:0], 5'b0} : {r_N[11:0], 4'b0};
+                    c_n_stride_q <= r_dtype ? 16'd32 : 16'd16;
                     a_m_q <= r_src0;      a_n_q <= r_src0;
                     b_m_q <= r_src1;      b_n_q <= r_src1;
                     c_m_q <= r_dst;       c_n_q <= r_dst;
@@ -702,8 +707,10 @@ module gemm_ctrl
 
                     // Tile base addresses are running counters, maintained in
                     // ST_SETUP (start values) and ST_TILE_NEXT (increments).
-                    // INT8 keeps c_tile_base = r_dst: the TNP-003 kernel was
-                    // closed on silicon with that form.
+                    // INT8 and FP16 both step the output tile base, so a GEMM
+                    // with M > 16 or N > 16 writes C[m][n] to dst + m*N + n.
+                    // Limits from the 4-bit tile counters: M, N <= 256; K is
+                    // limited by the K tile counter as well (K <= 240).
 
                     // Reset load/store counters
                     load_row    <= '0;

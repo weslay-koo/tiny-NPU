@@ -101,7 +101,7 @@ package npu_pkg;
     // GEMM debug SRAM port: the host fills and reads the 1 KB GEMM byte SRAM
     // directly (A @0x000, B @0x100, C @0x200), so ucode -> GEMM can be
     // exercised before the DMA data path exists.
-    parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SADDR    = 32'h58;   // [9:0] byte address
+    parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SADDR    = 32'h58;   // [15:0] byte address (64 KB data SRAM)
     parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SDATA    = 32'h5C;   // [7:0] write data
     parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SRDATA   = 32'h60;   // [7:0] read data (read-only)
     parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SCTRL    = 32'h64;   // access trigger bits
