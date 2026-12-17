@@ -43,6 +43,7 @@ module graph_fetch
 
     gf_state_t state;
     logic [15:0] prog_len_r;
+    logic        end_seen;      // the instruction being presented is OP_G_END
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -55,6 +56,7 @@ module graph_fetch
             instr_data  <= 128'd0;
             done        <= 1'b0;
             busy        <= 1'b0;
+            end_seen    <= 1'b0;
         end else begin
             case (state)
                 GF_IDLE: begin
@@ -83,15 +85,15 @@ module graph_fetch
                 end
 
                 GF_CHECK: begin
-                    // rd_data (dout_a) is now stable from previous cycle
+                    // rd_data (dout_a) is now stable from previous cycle.
+                    // OP_G_END is presented like any other instruction and
+                    // held until the dispatcher takes it (the dispatcher may
+                    // still be executing the previous op); the fetch only
+                    // finishes after that handshake.
                     instr_data  <= rd_data;
                     instr_valid <= 1'b1;
-                    // Check for OP_G_END (opcode in bits [7:0])
-                    if (rd_data[7:0] == OP_G_END) begin
-                        state <= GF_DONE;
-                    end else begin
-                        state <= GF_PRESENT;
-                    end
+                    end_seen    <= (rd_data[7:0] == OP_G_END);
+                    state       <= GF_PRESENT;
                 end
 
                 GF_PRESENT: begin
@@ -99,7 +101,7 @@ module graph_fetch
                     if (instr_ready) begin
                         instr_valid <= 1'b0;
                         pc          <= pc + 16'd1;
-                        if (pc + 16'd1 >= prog_len_r) begin
+                        if (end_seen || (pc + 16'd1 >= prog_len_r)) begin
                             state <= GF_DONE;
                         end else begin
                             state <= GF_READ;

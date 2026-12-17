@@ -143,15 +143,19 @@ module gemm_ctrl
     // pin is driven by a register through a 2:1 select only.
     //   PH_SEL  : select the accumulator element, issue the ACC SRAM read
     //   PH_SUM  : register acc_rd_data + acc_sel_q (multi-K read-modify-write)
-    //   PH_PROD : register acc * scale (first half of requantize)
-    //   PH_DATA : register the output byte (shift + saturate, or saturate only)
+    //   PH_PROD : register the four pair sums of acc * scale (stage 1)
+    //   PH_RQ1  : requantize only: register their sum, acc * scale (stage 2)
+    //   PH_RQ2  : requantize only: register the rounded product shifted by
+    //             shift[3:0] (stage 3)
+    //   PH_DATA : register the output byte (stage 2 of the requantize tail:
+    //             shift by shift[7:4]<<4 and saturate, or saturate only)
     //             and the FP16 value of the element
     //   PH_WR   : write beat (byte SRAM / ACC SRAM), low byte for FP16 last tile
     //   PH_WR2  : high byte for the FP16 last K-tile
     // Elements written to the ACC SRAM (first K-tile, middle K-tiles) skip
-    // PH_PROD / PH_DATA: their data already comes from a register.
+    // PH_PROD / PH_RQ1 / PH_DATA: their data already comes from a register.
     localparam logic [2:0] PH_SEL = 3'd0, PH_SUM = 3'd1, PH_PROD = 3'd2,
-                          PH_DATA = 3'd3, PH_WR = 3'd4, PH_WR2 = 3'd5;
+                          PH_DATA = 3'd3, PH_WR = 3'd4, PH_WR2 = 3'd5, PH_RQ1 = 3'd6, PH_RQ2 = 3'd7;
     logic [2:0] store_phase;
 
     // Registered accumulator readout and the addresses that go with it
@@ -159,7 +163,13 @@ module gemm_ctrl
     logic signed [ACC_W-1:0]  acc_sum_q;    // acc_rd_data + acc_sel_q
     logic [SRAM_ADDR_W-1:0]   wr_addr_q;    // output (byte) SRAM write address
     logic [7:0]               acc_addr_q;   // ACC SRAM element address
-    logic signed [63:0]       rq_prod_q;    // acc * scale, first half of requantize
+    // Requantize product tree.  |acc * scale| < 2^(ACC_W+8), so ACC_W+9-bit
+    // signed partial sums cannot overflow; every term has the sign of acc.
+    localparam int RQ_W = ACC_W + 9;
+    logic signed [RQ_W-1:0]   rq_s01_q, rq_s23_q, rq_s45_q, rq_s67_q;   // pair sums (PH_PROD)
+    logic signed [63:0]       rq_prod_q;    // acc * scale (PH_RQ1)
+    logic signed [63:0]       rq_lo_q;      // rounded product >> shift[3:0] (PH_RQ2)
+    logic [7:0]               rq_sh_hi_q;   // remaining shift, multiple of 16
     logic signed [ACC_W-1:0]  acc_dq;       // accumulator value, delayed to PH_DATA
     logic signed [7:0]        wr_data_q;    // byte written to the output SRAM in PH_WR
     logic [15:0]              fp16_q;       // FP16 value written in PH_WR / PH_WR2
@@ -169,23 +179,56 @@ module gemm_ctrl
     // product fits in 41 bits, so no signed overflow can occur.  Three adder
     // levels replace a bare DSP multiply, whose input-to-P-register delay
     // alone is about 2.3 ns.
-    function automatic logic signed [63:0] mul_scale(
+    // acc * scale as a tree over the addends selected by the scale bits,
+    // split over two register stages: the four pair sums in PH_PROD, their
+    // sum in PH_RQ1.  Same result as 64'(acc) * 64'(scale): the product fits
+    // in ACC_W+8 bits, so the narrower partial sums are exact.
+    function automatic logic signed [RQ_W-1:0] rq_term(
         input logic signed [ACC_W-1:0] acc,
-        input logic [7:0]              scale
+        input logic                    sel,
+        input int                      b
     );
-        logic signed [63:0] t [0:7];
-        logic signed [63:0] s01, s23, s45, s67;
-        for (int b = 0; b < 8; b++)
-            t[b] = scale[b] ? (64'(acc) <<< b) : 64'sd0;
-        s01 = t[0] + t[1];
-        s23 = t[2] + t[3];
-        s45 = t[4] + t[5];
-        s67 = t[6] + t[7];
-        return (s01 + s23) + (s45 + s67);
+        return sel ? (RQ_W'(acc) <<< b) : '0;
     endfunction
 
-    // Second half of npu_pkg::requantize.  It must stay identical to the tail
-    // of that function: round to nearest, arithmetic shift, saturate to int8.
+    function automatic logic signed [RQ_W-1:0] rq_pair(
+        input logic signed [ACC_W-1:0] acc,
+        input logic [1:0]              sc,
+        input int                      b0
+    );
+        return rq_term(acc, sc[0], b0) + rq_term(acc, sc[1], b0 + 1);
+    endfunction
+
+    // Stage 1 of the requantize tail: round to nearest and shift by the low
+    // 4 bits of the shift amount.  Together with requant_stage2 this equals
+    // requant_finish below: an arithmetic shift by s is the shift by s[3:0]
+    // followed by the shift by s[7:4]<<4 (a second shift of 64 or more
+    // yields the sign bits only, exactly like a single large shift).
+    function automatic logic signed [63:0] requant_stage1(
+        input logic signed [63:0] product,
+        input logic [7:0]         shift
+    );
+        logic signed [63:0] rounded;
+        if (shift > 0)
+            rounded = product + (64'sd1 <<< (shift - 1));
+        else
+            rounded = product;
+        return rounded >>> shift[3:0];
+    endfunction
+
+    // Stage 2 of the requantize tail: the remaining shift and saturation.
+    function automatic logic signed [7:0] requant_stage2(
+        input logic signed [63:0] lo,
+        input logic [7:0]         sh_hi
+    );
+        logic signed [31:0] shifted;
+        shifted = 32'(lo >>> sh_hi);
+        return saturate_i8(shifted);
+    endfunction
+
+    // Second half of npu_pkg::requantize, kept as the reference the two
+    // stages above must reproduce: round to nearest, arithmetic shift,
+    // saturate to int8.  Not used by the data path itself.
     function automatic logic signed [7:0] requant_finish(
         input logic signed [63:0] product,
         input logic [7:0]         shift
@@ -551,7 +594,13 @@ module gemm_ctrl
             store_phase   <= '0;
             acc_sel_q     <= '0;
             acc_sum_q     <= '0;
+            rq_s01_q      <= '0;
+            rq_s23_q      <= '0;
+            rq_s45_q      <= '0;
+            rq_s67_q      <= '0;
             rq_prod_q     <= '0;
+            rq_lo_q       <= '0;
+            rq_sh_hi_q    <= '0;
             acc_dq        <= '0;
             wr_data_q     <= '0;
             fp16_q        <= '0;
@@ -850,8 +899,9 @@ module gemm_ctrl
                         end
                     end else begin
                         // Pipelined store.  Byte-SRAM writes run
-                        //   PH_SEL -> [PH_SUM] -> PH_PROD -> PH_DATA -> PH_WR [-> PH_WR2]
-                        // (PH_SUM only for the multi-K read-modify-write, PH_WR2 only for
+                        //   PH_SEL -> [PH_SUM] -> PH_PROD -> [PH_RQ1 -> PH_RQ2] -> PH_DATA -> PH_WR [-> PH_WR2]
+                        // (PH_SUM only for the multi-K read-modify-write, PH_RQ1/PH_RQ2 only
+                        // with requantization, PH_WR2 only for
                         // the FP16 last tile); ACC-SRAM writes go PH_SEL [-> PH_SUM] -> PH_WR.
                         if (store_phase == PH_SEL) begin
                             // Select beat: register the accumulator element (256:1
@@ -875,19 +925,37 @@ module gemm_ctrl
                             acc_sum_q   <= acc_rd_data + acc_sel_q;
                             store_phase <= last_k_tile ? PH_PROD : PH_WR;   // middle tiles write the ACC SRAM directly
                         end else if (store_phase == PH_PROD) begin
-                            // Product beat: first half of requantize (acc * scale), ends at a register
+                            // Product beat, stage 1: the four pair sums of acc * scale
                             if (multi_k && !first_k_tile) begin
-                                acc_dq    <= acc_sum_q;
-                                rq_prod_q <= mul_scale(acc_sum_q, r_scale);
+                                acc_dq <= acc_sum_q;
+                                rq_s01_q <= rq_pair(acc_sum_q, r_scale[1:0], 0);
+                                rq_s23_q <= rq_pair(acc_sum_q, r_scale[3:2], 2);
+                                rq_s45_q <= rq_pair(acc_sum_q, r_scale[5:4], 4);
+                                rq_s67_q <= rq_pair(acc_sum_q, r_scale[7:6], 6);
                             end else begin
-                                acc_dq    <= acc_sel_q;
-                                rq_prod_q <= mul_scale(acc_sel_q, r_scale);
+                                acc_dq <= acc_sel_q;
+                                rq_s01_q <= rq_pair(acc_sel_q, r_scale[1:0], 0);
+                                rq_s23_q <= rq_pair(acc_sel_q, r_scale[3:2], 2);
+                                rq_s45_q <= rq_pair(acc_sel_q, r_scale[5:4], 4);
+                                rq_s67_q <= rq_pair(acc_sel_q, r_scale[7:6], 6);
                             end
+                            // Requantize uses three more register stages (PH_RQ1,
+                            // PH_RQ2, PH_DATA); the saturate-only path keeps its
+                            // original beat count.
+                            store_phase <= r_do_requant ? PH_RQ1 : PH_DATA;
+                        end else if (store_phase == PH_RQ1) begin
+                            // stage 2: the product, sign-extended to 64 bits
+                            rq_prod_q  <= 64'((rq_s01_q + rq_s23_q) + (rq_s45_q + rq_s67_q));
+                            store_phase <= PH_RQ2;
+                        end else if (store_phase == PH_RQ2) begin
+                            // stage 3: round to nearest and shift by shift[3:0]
+                            rq_lo_q    <= requant_stage1(rq_prod_q, r_shift);
+                            rq_sh_hi_q <= {r_shift[7:4], 4'b0};
                             store_phase <= PH_DATA;
                         end else if (store_phase == PH_DATA) begin
                             // Data beat: shift + saturate (or saturate only) and the FP16
                             // conversion of the element both end at registers here.
-                            wr_data_q  <= r_do_requant ? requant_finish(rq_prod_q, r_shift) : saturate_i8(acc_dq);
+                            wr_data_q  <= r_do_requant ? requant_stage2(rq_lo_q, rq_sh_hi_q) : saturate_i8(acc_dq);
                             fp16_q     <= fp32_to_fp16(acc_dq);
                             store_phase <= PH_WR;
                         end else begin

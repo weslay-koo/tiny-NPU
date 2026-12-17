@@ -246,7 +246,12 @@ module graph_dispatch
         GD_WAIT_DONE,
         GD_NEXT,
         GD_DONE,
-        GD_ERROR
+        GD_ERROR,
+    // Settle states: the SRAM output register (inside the BRAM) is captured
+    // into ew_val_b one cycle after the read; the compute/write state then
+    // works from that flip-flop instead of from the BRAM output pin.
+    GD_EXEC_EW_RD_B2,
+    GD_EXEC_RELU_RD2
     } gd_state_t;
 
     gd_state_t state, state_next;
@@ -433,7 +438,8 @@ module graph_dispatch
             end
 
             GD_EXEC_EW_RD_A: state_next = GD_EXEC_EW_RD_B;
-            GD_EXEC_EW_RD_B: state_next = GD_EXEC_EW_COMPUTE;
+            GD_EXEC_EW_RD_B:  state_next = GD_EXEC_EW_RD_B2;   // A is valid here, capture it
+            GD_EXEC_EW_RD_B2:  state_next = GD_EXEC_EW_COMPUTE;  // B is valid here, capture it
 
             GD_EXEC_EW_COMPUTE: begin
                 if (ew_idx >= ew_count - 16'd1)
@@ -449,7 +455,8 @@ module graph_dispatch
                     state_next = GD_EXEC_RELU_RD;
             end
 
-            GD_EXEC_RELU_RD: state_next = GD_EXEC_RELU_WR;
+            GD_EXEC_RELU_RD:  state_next = GD_EXEC_RELU_RD2;   // data valid here
+            GD_EXEC_RELU_RD2: state_next = GD_EXEC_RELU_WR;     // captured, write next
 
             GD_EXEC_RELU_WR: begin
                 if (ew_idx >= ew_count - 16'd1)
@@ -784,7 +791,7 @@ module graph_dispatch
             end
 
             // Element-wise read B
-            GD_EXEC_EW_RD_B: begin
+            GD_EXEC_EW_RD_B, GD_EXEC_EW_RD_B2: begin
                 ew_rd_en   = 1'b1;
                 ew_rd_addr = r_td1.sram_addr[SRAM0_AW-1:0] + ew_idx[SRAM0_AW-1:0];
             end
@@ -795,7 +802,7 @@ module graph_dispatch
                 ew_wr_addr = r_td2.sram_addr[SRAM0_AW-1:0] + ew_idx[SRAM0_AW-1:0];
                 begin
                     automatic logic signed [15:0] a_ext = {{8{ew_val_a[7]}}, ew_val_a};
-                    automatic logic signed [15:0] b_ext = {{8{ew_rd_data[7]}}, ew_rd_data};
+                    automatic logic signed [15:0] b_ext = {{8{ew_val_b[7]}}, ew_val_b};
                     automatic logic signed [15:0] result;
                     case (r_instr.opcode)
                         OP_G_EW_ADD: result = a_ext + b_ext;
@@ -815,7 +822,7 @@ module graph_dispatch
             end
 
             // RELU read
-            GD_EXEC_RELU_RD: begin
+            GD_EXEC_RELU_RD, GD_EXEC_RELU_RD2: begin
                 ew_rd_en   = 1'b1;
                 ew_rd_addr = r_td0.sram_addr[SRAM0_AW-1:0] + ew_idx[SRAM0_AW-1:0];
             end
@@ -824,7 +831,7 @@ module graph_dispatch
             GD_EXEC_RELU_WR: begin
                 ew_wr_en   = 1'b1;
                 ew_wr_addr = r_td2.sram_addr[SRAM0_AW-1:0] + ew_idx[SRAM0_AW-1:0];
-                ew_wr_data = ew_rd_data[7] ? 8'd0 : ew_rd_data;
+                ew_wr_data = ew_val_b[7] ? 8'd0 : ew_val_b;
             end
 
             GD_DONE: begin
@@ -1177,8 +1184,11 @@ module graph_dispatch
                     ew_val_a <= ew_rd_data;
                 end
 
+                GD_EXEC_EW_RD_B2: begin
+                    ew_val_b <= ew_rd_data;   // operand B, valid in this cycle
+                end
+
                 GD_EXEC_EW_COMPUTE: begin
-                    ew_val_b <= ew_rd_data;
                     ew_idx <= ew_idx + 16'd1;
                 end
 
@@ -1188,7 +1198,11 @@ module graph_dispatch
                 end
 
                 GD_EXEC_RELU_RD: begin
-                    // Read issued combinationally
+                    // Read issued combinationally; the data is valid in the next cycle
+                end
+
+                GD_EXEC_RELU_RD2: begin
+                    ew_val_b <= ew_rd_data;   // captured, used by RELU_WR
                 end
 
                 GD_EXEC_RELU_WR: begin

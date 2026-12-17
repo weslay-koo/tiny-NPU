@@ -71,6 +71,25 @@ module axi_lite_regs
     output logic [31:0]               token_idx_o,
     output logic [31:0]               debug_ctrl_o,
     output logic [31:0]               exec_mode_o,
+    // Graph mode loader image location (HBM byte addresses / byte lengths)
+    output logic [31:0]               prog_addr_o,
+    output logic [31:0]               prog_len_o,
+    output logic [31:0]               td_addr_o,
+    output logic [31:0]               td_len_o,
+    // Graph mode performance counters (read-only)
+    input  logic [31:0]               perf_total_i,
+    input  logic [31:0]               perf_gemm_i,
+    input  logic [31:0]               perf_softmax_i,
+    input  logic [31:0]               perf_dma_i,
+    input  logic [31:0]               perf_reduce_i,
+    input  logic [31:0]               perf_math_i,
+    input  logic [31:0]               perf_gather_i,
+    input  logic [31:0]               perf_slice_i,
+    input  logic [31:0]               perf_concat_i,
+    input  logic [31:0]               perf_avgpool_i,
+    input  logic [31:0]               perf_ew_i,
+    input  logic [31:0]               perf_overlap_i,
+    input  logic [31:0]               perf_stall_i,
 
     // -----------------------------------------------------------------------
     //  Microcode load port (host writes 128-bit words into the ucode SRAM)
@@ -120,6 +139,7 @@ module axi_lite_regs
     logic [31:0] reg_token_idx;
     logic [31:0] reg_debug_ctrl;
     logic [31:0] reg_exec_mode;
+    logic [31:0] reg_prog_addr, reg_prog_len, reg_td_addr, reg_td_len;
     logic [31:0] reg_ucode_wdata0, reg_ucode_wdata1, reg_ucode_wdata2, reg_ucode_wdata3;
     logic [31:0] reg_ucode_waddr;
     logic        uc_wr_en_r;
@@ -248,6 +268,10 @@ module axi_lite_regs
             reg_token_idx      <= 32'd0;
             reg_debug_ctrl     <= 32'd0;
             reg_exec_mode      <= 32'd0;
+            reg_prog_addr     <= 32'd0;
+            reg_prog_len      <= 32'd0;
+            reg_td_addr       <= 32'd0;
+            reg_td_len        <= 32'd0;
             reg_ucode_wdata0   <= 32'd0;
             reg_ucode_wdata1   <= 32'd0;
             reg_ucode_wdata2   <= 32'd0;
@@ -315,6 +339,10 @@ module axi_lite_regs
                     REG_TOKEN_IDX[7:0]:      reg_token_idx      <= strb_write(reg_token_idx,      wr_data, wr_strb);
                     REG_DEBUG_CTRL[7:0]:     reg_debug_ctrl     <= strb_write(reg_debug_ctrl,     wr_data, wr_strb);
                     REG_EXEC_MODE[7:0]:      reg_exec_mode      <= strb_write(reg_exec_mode,      wr_data, wr_strb);
+                    REG_PROG_ADDR[7:0]:      reg_prog_addr     <= strb_write(reg_prog_addr,     wr_data, wr_strb);
+                    REG_PROG_LEN[7:0]:       reg_prog_len      <= strb_write(reg_prog_len,      wr_data, wr_strb);
+                    REG_TD_ADDR[7:0]:        reg_td_addr       <= strb_write(reg_td_addr,       wr_data, wr_strb);
+                    REG_TD_LEN[7:0]:         reg_td_len        <= strb_write(reg_td_len,        wr_data, wr_strb);
                     REG_UCODE_WDATA0[7:0]:   reg_ucode_wdata0   <= strb_write(reg_ucode_wdata0,   wr_data, wr_strb);
                     REG_UCODE_WDATA1[7:0]:   reg_ucode_wdata1   <= strb_write(reg_ucode_wdata1,   wr_data, wr_strb);
                     REG_UCODE_WDATA2[7:0]:   reg_ucode_wdata2   <= strb_write(reg_ucode_wdata2,   wr_data, wr_strb);
@@ -393,6 +421,24 @@ module axi_lite_regs
                     REG_TOKEN_IDX[7:0]:      s_axil_rdata <= reg_token_idx;
                     REG_DEBUG_CTRL[7:0]:     s_axil_rdata <= reg_debug_ctrl;
                     REG_EXEC_MODE[7:0]:      s_axil_rdata <= reg_exec_mode;
+                    REG_PROG_ADDR[7:0]:      s_axil_rdata <= reg_prog_addr;
+                    REG_PROG_LEN[7:0]:       s_axil_rdata <= reg_prog_len;
+                    REG_TD_ADDR[7:0]:        s_axil_rdata <= reg_td_addr;
+                    REG_TD_LEN[7:0]:         s_axil_rdata <= reg_td_len;
+                    // performance counters are read-only (writes ignored)
+                    REG_PERF_TOTAL[7:0]:      s_axil_rdata <= perf_total_i;
+                    REG_PERF_GEMM[7:0]:       s_axil_rdata <= perf_gemm_i;
+                    REG_PERF_SOFTMAX[7:0]:    s_axil_rdata <= perf_softmax_i;
+                    REG_PERF_DMA[7:0]:        s_axil_rdata <= perf_dma_i;
+                    REG_PERF_REDUCE[7:0]:     s_axil_rdata <= perf_reduce_i;
+                    REG_PERF_MATH[7:0]:       s_axil_rdata <= perf_math_i;
+                    REG_PERF_GATHER[7:0]:     s_axil_rdata <= perf_gather_i;
+                    REG_PERF_SLICE[7:0]:      s_axil_rdata <= perf_slice_i;
+                    REG_PERF_CONCAT[7:0]:     s_axil_rdata <= perf_concat_i;
+                    REG_PERF_AVGPOOL[7:0]:    s_axil_rdata <= perf_avgpool_i;
+                    REG_PERF_EW[7:0]:         s_axil_rdata <= perf_ew_i;
+                    REG_PERF_OVERLAP[7:0]:    s_axil_rdata <= perf_overlap_i;
+                    REG_PERF_STALL[7:0]:      s_axil_rdata <= perf_stall_i;
                     REG_UCODE_WDATA0[7:0]:   s_axil_rdata <= reg_ucode_wdata0;
                     REG_UCODE_WDATA1[7:0]:   s_axil_rdata <= reg_ucode_wdata1;
                     REG_UCODE_WDATA2[7:0]:   s_axil_rdata <= reg_ucode_wdata2;
@@ -455,6 +501,10 @@ module axi_lite_regs
     assign token_idx_o      = reg_token_idx;
     assign debug_ctrl_o     = reg_debug_ctrl;
     assign exec_mode_o      = reg_exec_mode;
+    assign prog_addr_o      = reg_prog_addr;
+    assign prog_len_o       = reg_prog_len;
+    assign td_addr_o        = reg_td_addr;
+    assign td_len_o         = reg_td_len;
 
     // Microcode load port
     assign uc_wr_en_o   = uc_wr_en_r;

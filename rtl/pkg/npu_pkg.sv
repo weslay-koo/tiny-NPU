@@ -105,6 +105,26 @@ package npu_pkg;
     parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SDATA    = 32'h5C;   // [7:0] write data
     parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SRDATA   = 32'h60;   // [7:0] read data (read-only)
     parameter logic [AXIL_ADDR_W-1:0] REG_GEMM_SCTRL    = 32'h64;   // access trigger bits
+    // Graph mode loader (TNP-005): program / tensor-descriptor image in HBM
+    parameter logic [AXIL_ADDR_W-1:0] REG_PROG_ADDR     = 32'h68;   // HBM byte address of program.bin
+    parameter logic [AXIL_ADDR_W-1:0] REG_PROG_LEN      = 32'h6C;   // program.bin size in bytes (multiple of 16)
+    parameter logic [AXIL_ADDR_W-1:0] REG_TD_ADDR       = 32'h70;   // HBM byte address of tdesc.bin
+    parameter logic [AXIL_ADDR_W-1:0] REG_TD_LEN        = 32'h74;   // tdesc.bin size in bytes (multiple of 32)
+    // Graph mode performance counters (read-only, 32-bit cycle counts,
+    // cleared by reset and by every graph START)
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_TOTAL     = 32'h78;   // cycles while the dispatcher is active
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_GEMM      = 32'h7C;   // cycles waiting for the GEMM engine
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_SOFTMAX   = 32'h80;   // cycles waiting for softmax
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_DMA       = 32'h84;   // cycles waiting for DMA
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_REDUCE    = 32'h88;   // cycles waiting for reduce
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_MATH      = 32'h8C;   // cycles waiting for math
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_GATHER    = 32'h90;   // cycles waiting for gather
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_SLICE     = 32'h94;   // cycles waiting for slice
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_CONCAT    = 32'h98;   // cycles waiting for concat
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_AVGPOOL   = 32'h9C;   // cycles waiting for avgpool
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_EW        = 32'hA0;   // cycles in element-wise / ReLU states
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_OVERLAP   = 32'hA4;   // cycles with overlapped execution
+    parameter logic [AXIL_ADDR_W-1:0] REG_PERF_STALL     = 32'hA8;   // cycles stalled by the scheduler
 
     // REG_GEMM_SCTRL bits: write 1 to trigger, the register reads as 0
     parameter int GEMM_SCTRL_WR  = 0;   // write SDATA to SRAM[SADDR] (one cycle)

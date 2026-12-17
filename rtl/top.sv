@@ -106,13 +106,27 @@ module top
     wire              gemm_srd;      // 1-cycle pulse: read SADDR
     wire        [7:0] gemm_srdata;   // read data, captured by u_regs one cycle after gemm_srd
 
-    // Graph mode status (tied to 0 until graph_top is instantiated)
+    // Graph mode status (graph_top outputs; all zero in legacy mode)
     logic [31:0] graph_status_w;
     logic [31:0] graph_pc_w;
     logic [31:0] graph_last_op_w;
-    assign graph_status_w  = 32'd0;
-    assign graph_pc_w      = 32'd0;
-    assign graph_last_op_w = 32'd0;
+    logic        graph_busy;
+    logic        graph_done;
+    // Graph-mode DMA / GEMM command ports of graph_top
+    logic        gp_dma_cmd_valid;
+    logic [31:0] gp_dma_ddr_addr;
+    logic [15:0] gp_dma_sram_addr, gp_dma_length;
+    logic        gp_dma_direction, gp_dma_strided;
+    logic [31:0] gp_dma_stride;
+    logic [15:0] gp_dma_count, gp_dma_block_len;
+    logic        gp_gm_cmd_valid;
+    logic [15:0] gp_gm_src0, gp_gm_src1, gp_gm_dst, gp_gm_m, gp_gm_n, gp_gm_k, gp_gm_imm;
+    logic [7:0]  gp_gm_flags, gp_gm_dtype;
+    // Graph mode performance counters (cycle counts, see graph_dispatch)
+    logic [31:0] perf_total, perf_gemm, perf_softmax, perf_dma, perf_reduce, perf_math;
+    logic [31:0] perf_gather, perf_slice, perf_concat, perf_avgpool, perf_ew, perf_overlap, perf_stall;
+    // Graph loader image location (HBM byte address / byte length)
+    logic [31:0] reg_prog_addr, reg_prog_len, reg_td_addr, reg_td_len;
 
     // Exec mode convenience
     wire graph_mode = (reg_exec_mode[0] == 1'b1);
@@ -180,6 +194,8 @@ module top
     wire  [7:0]              gemm_sram_dout;
     logic                    gm_busy;        // GEMM engine busy (declared here for dbg_ok)
     wire                     dbg_ok;         // debug port may access the GEMM SRAM
+    wire                     gl_busy;         // graph loader active (declared here for npu_busy)
+    logic                    graph_gm_dtype_err;  // a graph GEMM asked for a non-INT8 dtype
 
     // Decoded fields from decoder
     logic [15:0] dec_gemm_src0, dec_gemm_src1, dec_gemm_dst;
@@ -204,8 +220,11 @@ module top
     // In legacy mode, legacy pipeline is active
     wire legacy_start_pulse = start_pulse && !graph_mode;
 
-    assign npu_busy = graph_mode ? 1'b0 : |engine_busy;
-    assign npu_error = 1'b0; // TODO: aggregate errors
+    // Graph mode: busy from the loader (program/TD image) and graph_top;
+    // error from the dispatcher error flag or an unsupported strided DMA.
+    logic graph_dma_err;
+    assign npu_busy  = graph_mode ? (gl_busy | graph_busy) : |engine_busy;
+    assign npu_error = graph_mode ? (graph_status_w[2] | graph_dma_err | graph_gm_dtype_err) : 1'b0;   // [2] = dispatcher error
 
     // Latch done signal so it persists until next START
     logic npu_done_latch;
@@ -215,6 +234,8 @@ module top
         else if (legacy_start_pulse)
             npu_done_latch <= 1'b0;
         else if (!graph_mode && (program_end || fetch_done))
+            npu_done_latch <= 1'b1;
+        else if (graph_mode && graph_done)
             npu_done_latch <= 1'b1;
     end
     assign npu_done = npu_done_latch;
@@ -260,6 +281,23 @@ module top
         .token_idx_o      (reg_token_idx),
         .debug_ctrl_o     (reg_debug_ctrl),
         .exec_mode_o      (reg_exec_mode),
+        .prog_addr_o      (reg_prog_addr),
+        .prog_len_o       (reg_prog_len),
+        .td_addr_o        (reg_td_addr),
+        .td_len_o         (reg_td_len),
+        .perf_total_i     (perf_total),
+        .perf_gemm_i      (perf_gemm),
+        .perf_softmax_i   (perf_softmax),
+        .perf_dma_i       (perf_dma),
+        .perf_reduce_i    (perf_reduce),
+        .perf_math_i      (perf_math),
+        .perf_gather_i    (perf_gather),
+        .perf_slice_i     (perf_slice),
+        .perf_concat_i    (perf_concat),
+        .perf_avgpool_i   (perf_avgpool),
+        .perf_ew_i        (perf_ew),
+        .perf_overlap_i   (perf_overlap),
+        .perf_stall_i     (perf_stall),
         .uc_wr_en_o       (uc_wr_en),
         .uc_wr_addr_o     (uc_wr_addr),
         .uc_wr_data_o     (uc_wr_data),
@@ -541,30 +579,94 @@ module top
     );
 
     // =========================================================================
-    // DMA Command Translation (decode -> DMA engine)
+    // DMA Command Translation -- three sources that are never active at the
+    // same time:
+    //   legacy decoder : OP_DMA_LOAD / OP_DMA_STORE, HBM address = base
+    //                    register (flags[2:0]) + 16-bit offset
+    //   graph_top      : OP_G_DMA_LOAD / OP_G_DMA_STORE, HBM address = the
+    //                    32-bit ddr_addr of the tensor descriptor, SRAM
+    //                    offset = its sram_addr (mod 1024 in the byte SRAM)
+    //   graph loader   : program.bin / tdesc.bin image (HBM byte address)
+    // The read engine's data consumer is chosen at command issue: the
+    // byte-SRAM serializer (legacy and graph DMA) or the loader.
     // =========================================================================
+    logic        gl_cmd_valid;          // loader -> read engine
+    logic [31:0] gl_cmd_addr;
+    logic [23:0] gl_cmd_len;
+    logic        rd_to_loader;          // current read command belongs to the loader
+
+    wire gp_dma_load  = gp_dma_cmd_valid && !gp_dma_direction && !gp_dma_strided;
+    wire gp_dma_store = gp_dma_cmd_valid &&  gp_dma_direction && !gp_dma_strided;
+    // graph_top holds dma_cmd_valid until dma_done: arm the bridge on the
+    // rising edge only (the legacy decoder issues a single-cycle pulse)
+    logic gp_dma_load_d, gp_dma_store_d;
+    always_ff @(posedge clk or negedge rst_int_n) begin
+        if (!rst_int_n) begin
+            gp_dma_load_d  <= 1'b0;
+            gp_dma_store_d <= 1'b0;
+        end else begin
+            gp_dma_load_d  <= gp_dma_load;
+            gp_dma_store_d <= gp_dma_store;
+        end
+    end
+    wire gp_dma_load_pulse  = gp_dma_load  && !gp_dma_load_d;
+    wire gp_dma_store_pulse = gp_dma_store && !gp_dma_store_d;
+    wire dma_ld_cmd_valid = graph_mode ? gp_dma_load_pulse  : dma_rd_cmd_valid;
+    wire [15:0] dma_ld_cmd_dst = graph_mode ? gp_dma_sram_addr : dec_dma_rd_dst;
+    wire [15:0] dma_ld_cmd_len = graph_mode ? gp_dma_length   : dec_dma_rd_len;
+    wire dma_st_cmd_valid = graph_mode ? gp_dma_store_pulse : dma_wr_cmd_valid;
+    wire [15:0] dma_st_cmd_src = graph_mode ? gp_dma_sram_addr : dec_dma_wr_src;
+    wire [15:0] dma_st_cmd_len = graph_mode ? gp_dma_length   : dec_dma_wr_len;
+
     always_comb begin
-        dma_rd_int_cmd_valid = dma_rd_cmd_valid;
-        case (dec_dma_rd_flags[2:0])
-            3'd0:    dma_rd_int_cmd_addr = reg_ddr_base_act + {16'b0, dec_dma_rd_src};
-            3'd1:    dma_rd_int_cmd_addr = reg_ddr_base_wgt + {16'b0, dec_dma_rd_src};
-            3'd2:    dma_rd_int_cmd_addr = reg_ddr_base_kv  + {16'b0, dec_dma_rd_src};
-            3'd4:    dma_rd_int_cmd_addr = reg_ucode_base   + {16'b0, dec_dma_rd_src};
-            default: dma_rd_int_cmd_addr = reg_ddr_base_act + {16'b0, dec_dma_rd_src};
-        endcase
-        dma_rd_int_cmd_len = {8'b0, dec_dma_rd_len};
-        dma_rd_int_cmd_tag = dec_dma_rd_flags[6:3];
+        dma_rd_int_cmd_valid = gl_cmd_valid;
+        dma_rd_int_cmd_addr  = gl_cmd_addr;
+        dma_rd_int_cmd_len   = gl_cmd_len;
+        dma_rd_int_cmd_tag   = 4'd0;
+        if (!gl_cmd_valid) begin
+            if (graph_mode) begin
+                dma_rd_int_cmd_valid = gp_dma_load;
+                dma_rd_int_cmd_addr  = gp_dma_ddr_addr;
+                dma_rd_int_cmd_len   = {8'b0, gp_dma_length};
+            end else begin
+                dma_rd_int_cmd_valid = dma_rd_cmd_valid;
+                case (dec_dma_rd_flags[2:0])
+                    3'd0:    dma_rd_int_cmd_addr = reg_ddr_base_act + {16'b0, dec_dma_rd_src};
+                    3'd1:    dma_rd_int_cmd_addr = reg_ddr_base_wgt + {16'b0, dec_dma_rd_src};
+                    3'd2:    dma_rd_int_cmd_addr = reg_ddr_base_kv  + {16'b0, dec_dma_rd_src};
+                    3'd4:    dma_rd_int_cmd_addr = reg_ucode_base   + {16'b0, dec_dma_rd_src};
+                    default: dma_rd_int_cmd_addr = reg_ddr_base_act + {16'b0, dec_dma_rd_src};
+                endcase
+                dma_rd_int_cmd_len = {8'b0, dec_dma_rd_len};
+                dma_rd_int_cmd_tag = dec_dma_rd_flags[6:3];
+            end
+        end
     end
 
     always_comb begin
-        dma_wr_int_cmd_valid = dma_wr_cmd_valid;
-        case (dec_dma_wr_flags[2:0])
-            3'd0:    dma_wr_int_cmd_addr = reg_ddr_base_act + {16'b0, dec_dma_wr_dst};
-            3'd3:    dma_wr_int_cmd_addr = reg_ddr_base_out + {16'b0, dec_dma_wr_dst};
-            default: dma_wr_int_cmd_addr = reg_ddr_base_out + {16'b0, dec_dma_wr_dst};
-        endcase
-        dma_wr_int_cmd_len = {8'b0, dec_dma_wr_len};
-        dma_wr_int_cmd_tag = dec_dma_wr_flags[6:3];
+        if (graph_mode) begin
+            dma_wr_int_cmd_valid = gp_dma_store;
+            dma_wr_int_cmd_addr  = gp_dma_ddr_addr;
+            dma_wr_int_cmd_len   = {8'b0, gp_dma_length};
+            dma_wr_int_cmd_tag   = 4'd0;
+        end else begin
+            dma_wr_int_cmd_valid = dma_wr_cmd_valid;
+            case (dec_dma_wr_flags[2:0])
+                3'd0:    dma_wr_int_cmd_addr = reg_ddr_base_act + {16'b0, dec_dma_wr_dst};
+                3'd3:    dma_wr_int_cmd_addr = reg_ddr_base_out + {16'b0, dec_dma_wr_dst};
+                default: dma_wr_int_cmd_addr = reg_ddr_base_out + {16'b0, dec_dma_wr_dst};
+            endcase
+            dma_wr_int_cmd_len = {8'b0, dec_dma_wr_len};
+            dma_wr_int_cmd_tag = dec_dma_wr_flags[6:3];
+        end
+    end
+
+    // Which consumer owns the beats of the current read command
+    always_ff @(posedge clk or negedge rst_int_n) begin
+        if (!rst_int_n)
+            rd_to_loader <= 1'b0;
+        else if (dma_rd_int_cmd_valid && dma_rd_int_cmd_ready)
+            rd_to_loader <= gl_cmd_valid;
     end
 
     // =========================================================================
@@ -597,13 +699,16 @@ module top
     wire [23:0]  dma_ld_beat_rem = dma_ld_len - (dma_ld_beats << DMA_BEAT_SHIFT);
     wire [4:0]   dma_ld_nb       = (dma_ld_beat_rem >= DMA_BYTES_PER_BEAT)
                                    ? 5'(DMA_BYTES_PER_BEAT) : dma_ld_beat_rem[4:0];
-    wire         dma_ld_beat     = dma_ld_active && dma_rd_data_valid;
+    wire         dma_ld_beat     = dma_ld_active && dma_rd_data_valid && !rd_to_loader;
     wire         dma_ld_last_b   = (dma_ld_b == dma_ld_nb - 5'd1);
     wire        dma_ld_wr_req  = dma_ld_beat;
     wire [9:0]  dma_ld_wr_addr = dma_ld_base + 10'(dma_ld_cnt[9:0]);
     wire [7:0]  dma_ld_wr_data = dma_rd_data[dma_ld_b * 8 +: 8];
 
-    assign dma_rd_data_ready = dma_ld_beat && dma_ld_last_b;
+    // The loader accepts beats itself (gl_accept); it never runs together
+    // with a DMA_LOAD through the serializer.
+    wire         gl_accept;
+    assign dma_rd_data_ready = rd_to_loader ? gl_accept : (dma_ld_beat && dma_ld_last_b);
 
     always_ff @(posedge clk or negedge rst_int_n) begin
         if (!rst_int_n) begin
@@ -613,11 +718,11 @@ module top
             dma_ld_cnt    <= '0;
             dma_ld_beats  <= '0;
             dma_ld_b      <= '0;
-        end else if (dma_rd_cmd_valid) begin
+        end else if (dma_ld_cmd_valid) begin
             // New command (the read engine accepts it in the same cycle)
-            dma_ld_active <= (dec_dma_rd_len != 16'd0);
-            dma_ld_base   <= dec_dma_rd_dst[9:0];
-            dma_ld_len    <= {8'b0, dec_dma_rd_len};
+            dma_ld_active <= (dma_ld_cmd_len != 16'd0);
+            dma_ld_base   <= dma_ld_cmd_dst[9:0];
+            dma_ld_len    <= {8'b0, dma_ld_cmd_len};
             dma_ld_cnt    <= '0;
             dma_ld_beats  <= '0;
             dma_ld_b      <= '0;
@@ -661,16 +766,16 @@ module top
             dma_st_total_beats <= '0;
             dma_st_k           <= '0;
             dma_st_beat        <= '0;
-        end else if (dma_wr_cmd_valid) begin
+        end else if (dma_st_cmd_valid) begin
             // New command; a zero length needs no beat (the write engine
             // finishes by itself).
-            dma_st_base        <= dec_dma_wr_src[9:0];
-            dma_st_len         <= {8'b0, dec_dma_wr_len};
+            dma_st_base        <= dma_st_cmd_src[9:0];
+            dma_st_len         <= {8'b0, dma_st_cmd_len};
             dma_st_beat_cnt    <= '0;
-            dma_st_total_beats <= (dec_dma_wr_len >> DMA_BEAT_SHIFT)
-                                + ((dec_dma_wr_len[DMA_BEAT_SHIFT-1:0] != '0) ? 24'd1 : 24'd0);
+            dma_st_total_beats <= (dma_st_cmd_len >> DMA_BEAT_SHIFT)
+                                + ((dma_st_cmd_len[DMA_BEAT_SHIFT-1:0] != '0) ? 24'd1 : 24'd0);
             dma_st_k           <= '0;
-            dma_st_state       <= (dec_dma_wr_len != 16'd0) ? DD_FILL : DD_IDLE;
+            dma_st_state       <= (dma_st_cmd_len != 16'd0) ? DD_FILL : DD_IDLE;
         end else begin
             case (dma_st_state)
                 DD_FILL: begin
@@ -735,19 +840,32 @@ module top
     // or the DMA bridge is active: a dropped write has no effect and a
     // dropped read leaves REG_GEMM_SRDATA unchanged.  Use the debug port only
     // while STATUS.busy is clear.
-    assign dbg_ok = ~gm_busy & ~dma_ld_active & (dma_st_state == DD_IDLE);
+    // The graph dispatcher's element-wise unit (ADD/MUL/RELU/...) also uses
+    // the byte SRAM, one byte per access with the 1-cycle read latency of
+    // sram_dp; it only runs in graph mode where the dispatcher executes one
+    // op at a time, so it never overlaps GEMM or the DMA bridge.  The debug
+    // port is closed while graph mode is selected.
+    wire        gp_ew_rd_en, gp_ew_wr_en;
+    wire [15:0] gp_ew_rd_addr, gp_ew_wr_addr;
+    wire [7:0]  gp_ew_wr_data;
+    wire [7:0]  gp_ew_rd_data;
+    assign gp_ew_rd_data = gemm_sram_dout;
+    assign dbg_ok = ~gm_busy & ~dma_ld_active & (dma_st_state == DD_IDLE) & ~graph_mode;
     wire        gemm_dbg_rd   = gemm_srd & dbg_ok;
     wire        gemm_dbg_wr   = gemm_swr & dbg_ok;
-    wire        gemm_sram_rd_en   = gm_rd_en | dma_st_rd_req | gemm_dbg_rd;
+    wire        gemm_sram_rd_en   = gm_rd_en | dma_st_rd_req | gp_ew_rd_en | gemm_dbg_rd;
     wire [9:0]  gemm_sram_rd_addr = gm_rd_en       ? gm_rd_addr
                                   : dma_st_rd_req ? dma_st_rd_addr
+                                  : gp_ew_rd_en   ? gp_ew_rd_addr[9:0]
                                   :                 gemm_saddr;
-    wire        gemm_sram_wr_en   = gm_wr_en | dma_ld_wr_req | gemm_dbg_wr;
+    wire        gemm_sram_wr_en   = gm_wr_en | dma_ld_wr_req | gp_ew_wr_en | gemm_dbg_wr;
     wire [9:0]  gemm_sram_wr_addr = gm_wr_en       ? gm_wr_addr
                                   : dma_ld_wr_req ? dma_ld_wr_addr
+                                  : gp_ew_wr_en   ? gp_ew_wr_addr[9:0]
                                   :                 gemm_saddr;
     wire [7:0]  gemm_sram_wr_data = gm_wr_en       ? gm_wr_data
                                   : dma_ld_wr_req ? dma_ld_wr_data
+                                  : gp_ew_wr_en   ? gp_ew_wr_data
                                   :                 gemm_sdata;
     // Write port register stage: the DMA byte mux and the debug data register
     // end at a flip-flop instead of the SRAM data pin.  A write requested in
@@ -814,16 +932,16 @@ module top
     ) u_gemm_ctrl (
         .clk            (clk),
         .rst_n          (rst_int_n),
-        .cmd_valid      (gemm_cmd_valid),
-        .cmd_src0       (dec_gemm_src0),
-        .cmd_src1       (dec_gemm_src1),
-        .cmd_dst        (dec_gemm_dst),
-        .cmd_M          (dec_gemm_m),
-        .cmd_N          (dec_gemm_n),
-        .cmd_K          (dec_gemm_k),
-        .cmd_flags      (dec_gemm_flags),
-        .cmd_imm        (16'd0),        // requantization is off while flags.REQUANT = 0
-        .cmd_dtype      (1'b0),         // INT8
+        .cmd_valid      (graph_mode ? (gp_gm_cmd_valid && gp_gm_dtype_ok) : gemm_cmd_valid),
+        .cmd_src0       (graph_mode ? gp_gm_src0 : dec_gemm_src0),
+        .cmd_src1       (graph_mode ? gp_gm_src1 : dec_gemm_src1),
+        .cmd_dst        (graph_mode ? gp_gm_dst  : dec_gemm_dst),
+        .cmd_M          (graph_mode ? gp_gm_m    : dec_gemm_m),
+        .cmd_N          (graph_mode ? gp_gm_n    : dec_gemm_n),
+        .cmd_K          (graph_mode ? gp_gm_k    : dec_gemm_k),
+        .cmd_flags      (graph_mode ? gp_gm_flags : dec_gemm_flags),
+        .cmd_imm        (graph_mode ? gp_gm_imm   : 16'd0),   // legacy: requantization is off
+        .cmd_dtype      (1'b0),        // INT8 only: see the note next to graph_dtype_err
         .sram_rd_en     (gm_rd_en),
         .sram_rd_addr   (gm_rd_addr),
         .sram_rd_data   (gm_rd_data),
@@ -873,6 +991,391 @@ module top
 
     // gemm_ctrl pulses done for one cycle in ST_DONE
     assign gemm_done = gm_done;
+
+    // =========================================================================
+    // Graph mode: program / tensor-descriptor loader, program SRAM, tensor
+    // table and graph_top.
+    //
+    // START in graph mode (REG_EXEC_MODE[0] = 1) first runs the loader:
+    //   1. program.bin : REG_PROG_ADDR / REG_PROG_LEN bytes from HBM.  One
+    //      128-bit AXI beat is one instruction word, written to u_prog_sram
+    //      at word 0, 1, 2, ...  REG_PROG_LEN is a byte count (multiple of 16).
+    //   2. tdesc.bin   : REG_TD_ADDR / REG_TD_LEN bytes from HBM.  Two beats
+    //      form one 256-bit tensor descriptor (low beat first), written to
+    //      entry 0, 1, ...  REG_TD_LEN is a byte count (multiple of 32).
+    // Then graph_top.start is pulsed with prog_len = instruction count.
+    // STATUS.busy covers the loader and graph_top, STATUS.done follows the
+    // graph done latch, STATUS.error is the dispatcher error flag (or an
+    // unsupported strided DMA).  REG_EXEC_MODE[1] selects the scheduler:
+    // 0 = serial, 1 = overlap.  The 1 KB byte SRAM is the only data memory
+    // in this build, so tensor descriptors must keep every tensor below
+    // 1024 bytes and the scheduler must be serial.
+    // =========================================================================
+    typedef enum logic [2:0] { GL_IDLE, GL_CMD, GL_DATA, GL_LAST, GL_START } gl_state_t;
+    gl_state_t  gl_state;
+    logic [31:0] gl_addr;
+    logic [23:0] gl_len, gl_cnt;
+    logic [15:0] gl_word;            // program word index / TD entry index
+    logic        gl_td_phase;        // 0 = program, 1 = tensor descriptors
+    logic        gl_half;            // TD: 0 = low beat expected, 1 = high beat
+    logic [127:0] gl_cap, gl_lo;     // captured beat / TD low half
+    logic        gl_writing;         // SRAM write of the last captured beat
+    logic        gl_wr_entry;        // the captured TD beat completes an entry
+    logic [15:0] gl_waddr;           // write address latched with the capture
+    logic [15:0] graph_prog_len;
+    logic        graph_start_r;
+    assign       gl_busy = (gl_state != GL_IDLE);
+    wire         graph_start_req = start_pulse && graph_mode;
+    // One beat every other cycle: capture from the AXI R channel, then
+    // write the captured register (no combinational path into the SRAM).
+    assign gl_accept = (gl_state == GL_DATA) && dma_rd_data_valid && !gl_writing;
+    wire gl_prog_we = gl_writing && !gl_td_phase;
+    wire gl_td_we   = gl_writing &&  gl_td_phase && gl_wr_entry;
+    wire [255:0] gl_td_word = {gl_cap, gl_lo};
+
+    always_ff @(posedge clk or negedge rst_int_n) begin
+        if (!rst_int_n) begin
+            gl_state       <= GL_IDLE;
+            gl_addr        <= '0;
+            gl_len         <= '0;
+            gl_cnt         <= '0;
+            gl_word        <= '0;
+            gl_td_phase    <= 1'b0;
+            gl_half        <= 1'b0;
+            gl_cap         <= '0;
+            gl_lo          <= '0;
+            gl_writing      <= 1'b0;
+            gl_wr_entry     <= 1'b0;
+            gl_waddr        <= '0;
+            graph_prog_len <= '0;
+            graph_start_r  <= 1'b0;
+        end else begin
+            graph_start_r <= 1'b0;
+            case (gl_state)
+                GL_IDLE: begin
+                    if (graph_start_req) begin
+                        gl_addr        <= reg_prog_addr;
+                        gl_len         <= reg_prog_len[23:0];
+                        gl_cnt         <= '0;
+                        gl_word        <= '0;
+                        gl_td_phase    <= 1'b0;
+                        gl_half        <= 1'b0;
+                        gl_writing     <= 1'b0;
+                        graph_prog_len <= {12'd0, reg_prog_len[19:4]};   // bytes / 16
+                        gl_state       <= GL_CMD;
+                    end
+                end
+                GL_CMD: begin
+                    // The command is held until the idle read engine takes it
+                    if (dma_rd_int_cmd_ready) begin
+                        gl_cnt   <= '0;
+                        gl_state <= (gl_len == 24'd0) ? GL_LAST : GL_DATA;
+                    end
+                end
+                GL_DATA: begin
+                    if (gl_writing) begin
+                        gl_writing  <= 1'b0;
+                        gl_wr_entry <= 1'b0;
+                    end else if (dma_rd_data_valid) begin
+                        // gl_accept: this beat is taken now and written in the
+                        // next cycle while the following beat is already
+                        // presented.
+                        gl_cap     <= dma_rd_data;
+                        gl_writing <= 1'b1;
+                        gl_waddr   <= gl_word;
+                        gl_cnt     <= gl_cnt + 24'd16;
+                        if (!gl_td_phase) begin
+                            gl_wr_entry <= 1'b0;
+                            gl_word     <= gl_word + 16'd1;
+                        end else if (gl_half) begin
+                            gl_wr_entry <= 1'b1;
+                            gl_half     <= 1'b0;
+                            gl_word     <= gl_word + 16'd1;
+                        end else begin
+                            gl_wr_entry <= 1'b0;
+                            gl_lo       <= dma_rd_data;
+                            gl_half     <= 1'b1;
+                        end
+                        if (dma_rd_data_last)
+                            gl_state <= GL_LAST;
+                    end
+                end
+                GL_LAST: begin
+                    // The write of the final beat commits at this edge
+                    if (!gl_td_phase && reg_td_len != 32'd0) begin
+                        gl_addr     <= reg_td_addr;
+                        gl_len      <= reg_td_len[23:0];
+                        gl_td_phase <= 1'b1;
+                        gl_half     <= 1'b0;
+                        gl_writing  <= 1'b0;
+                        gl_wr_entry <= 1'b0;
+                        gl_word     <= '0;          // tensor descriptors start at entry 0
+                        gl_state    <= GL_CMD;
+                    end else begin
+                        gl_state <= GL_START;
+                    end
+                end
+                GL_START: begin
+                    graph_start_r <= 1'b1;
+                    gl_state      <= GL_IDLE;
+                end
+                default: gl_state <= GL_IDLE;
+            endcase
+        end
+    end
+    assign gl_cmd_valid = (gl_state == GL_CMD);
+    assign gl_cmd_addr  = gl_addr;
+    assign gl_cmd_len   = gl_len;
+
+    // Program SRAM: port B = loader writes, port A = graph_fetch reads
+    logic [9:0]   prog_rd_addr;
+    logic         prog_rd_en;
+    logic [127:0] prog_rd_data;
+    sram_dp #(.DEPTH(1024), .WIDTH(128)) u_prog_sram (
+        .clk    (clk),
+        .en_a   (prog_rd_en),
+        .we_a   (1'b0),
+        .addr_a (prog_rd_addr),
+        .din_a  (128'd0),
+        .dout_a (prog_rd_data),
+        .en_b   (gl_prog_we),
+        .we_b   (gl_prog_we),
+        .addr_b (gl_waddr[9:0]),
+        .din_b  (gl_cap),
+        .dout_b ()
+    );
+
+    // Tensor table: 256 entries x 256 bit, three read ports for graph_top
+    logic [7:0]   td_rd0_addr, td_rd1_addr, td_rd2_addr;
+    logic [255:0] td_rd0_data, td_rd1_data, td_rd2_data;
+    tensor_table u_tensor_table (
+        .clk      (clk),
+        .rst_n    (rst_int_n),
+        .wr_en    (gl_td_we),
+        .wr_addr  (gl_waddr[7:0]),
+        .wr_data  (gl_td_word),
+        .rd0_addr (td_rd0_addr),
+        .rd0_data (td_rd0_data),
+        .rd1_addr (td_rd1_addr),
+        .rd1_data (td_rd1_data),
+        .rd2_addr (td_rd2_addr),
+        .rd2_data (td_rd2_data)
+    );
+
+    // graph_top
+    logic gp_sm_valid, gp_re_valid, gp_me_valid, gp_ga_valid, gp_sl_valid, gp_ct_valid;
+    logic gp_ap_valid, gp_mp_valid, gp_pd_valid, gp_rz_valid, gp_ca_valid;
+    logic gp_sm_done,  gp_re_done,  gp_me_done,  gp_ga_done,  gp_sl_done,  gp_ct_done;
+    logic gp_ap_done,  gp_mp_done,  gp_pd_done,  gp_rz_done,  gp_ca_done;
+    logic gp_dma_done;
+    logic gp_ew_busy;
+
+    // This build enables the INT8 GEMM datapath only.  With the dtype input
+    // left variable, synthesis keeps the complete FP16 MAC/accumulate/store
+    // path of the array (+156k LUT, +256 DSP) which is not needed for TNP-005.
+    // A graph GEMM whose descriptor dtype is not 0 is rejected: the command
+    // is not forwarded and STATUS.error is raised.
+    wire  gp_gm_dtype_ok = (gp_gm_dtype == 8'd0);
+    logic gp_gm_ack_r;                     // one-cycle done for a rejected command
+    always_ff @(posedge clk or negedge rst_int_n) begin
+        if (!rst_int_n) begin
+            graph_gm_dtype_err <= 1'b0;
+            gp_gm_ack_r        <= 1'b0;
+        end else begin
+            gp_gm_ack_r <= gp_gm_cmd_valid && !gp_gm_dtype_ok;
+            if (graph_start_req)
+                graph_gm_dtype_err <= 1'b0;
+            else if (gp_gm_ack_r)
+                graph_gm_dtype_err <= 1'b1;
+        end
+    end
+
+    // Strided DMA is not supported by the byte-SRAM bridge: acknowledge the
+    // command at once and raise STATUS.error instead of stalling the graph.
+    logic gp_dma_strided_d;
+    logic gp_dma_strided_ack;
+    always_ff @(posedge clk or negedge rst_int_n) begin
+        if (!rst_int_n) begin
+            gp_dma_strided_d   <= 1'b0;
+            gp_dma_strided_ack <= 1'b0;
+            graph_dma_err      <= 1'b0;
+        end else begin
+            gp_dma_strided_ack <= gp_dma_cmd_valid && gp_dma_strided && !gp_dma_strided_d;
+            gp_dma_strided_d   <= gp_dma_cmd_valid && gp_dma_strided;
+            if (graph_start_req)
+                graph_dma_err <= 1'b0;
+            else if (gp_dma_strided_ack)
+                graph_dma_err <= 1'b1;
+        end
+    end
+    // Loader reads never reach the dispatcher; the engines' done pulses do
+    assign gp_dma_done = gp_dma_strided_ack |
+                         ((dma_rd_done & ~rd_to_loader) | dma_wr_done);
+
+    graph_top #(
+        .PROG_SRAM_AW (10),
+        .SRAM0_AW     (16)
+    ) u_graph_top (
+        .clk            (clk),
+        .rst_n          (rst_int_n),
+        .start          (graph_start_r),
+        .prog_len       (graph_prog_len),
+        .scheduler_mode (reg_exec_mode[1]),
+        .prog_rd_en     (prog_rd_en),
+        .prog_rd_addr   (prog_rd_addr),
+        .prog_rd_data   (prog_rd_data),
+        .td_rd0_addr    (td_rd0_addr),
+        .td_rd0_data    (td_rd0_data),
+        .td_rd1_addr    (td_rd1_addr),
+        .td_rd1_data    (td_rd1_data),
+        .td_rd2_addr    (td_rd2_addr),
+        .td_rd2_data    (td_rd2_data),
+        .gm_cmd_valid   (gp_gm_cmd_valid),
+        .gm_cmd_src0    (gp_gm_src0),
+        .gm_cmd_src1    (gp_gm_src1),
+        .gm_cmd_dst     (gp_gm_dst),
+        .gm_cmd_M       (gp_gm_m),
+        .gm_cmd_N       (gp_gm_n),
+        .gm_cmd_K       (gp_gm_k),
+        .gm_cmd_flags   (gp_gm_flags),
+        .gm_cmd_imm     (gp_gm_imm),
+        .gm_cmd_dtype   (gp_gm_dtype),
+        .gm_done        (gm_done | gp_gm_ack_r),
+        .sm_cmd_valid   (gp_sm_valid),
+        .sm_src_base    (),
+        .sm_dst_base    (),
+        .sm_length      (),
+        .sm_cmd_dtype   (),
+        .sm_done        (gp_sm_done),
+        .re_cmd_valid   (gp_re_valid),
+        .re_cmd_opcode  (),
+        .re_cmd_src_base(),
+        .re_cmd_dst_base(),
+        .re_cmd_reduce_dim(),
+        .re_cmd_outer_count(),
+        .re_done        (gp_re_done),
+        .me_cmd_valid   (gp_me_valid),
+        .me_cmd_opcode  (),
+        .me_cmd_src_base(),
+        .me_cmd_dst_base(),
+        .me_cmd_length  (),
+        .me_cmd_dtype   (),
+        .me_done        (gp_me_done),
+        .ga_cmd_valid   (gp_ga_valid),
+        .ga_cmd_src_base(),
+        .ga_cmd_idx_base(),
+        .ga_cmd_dst_base(),
+        .ga_cmd_num_indices(),
+        .ga_cmd_row_size(),
+        .ga_cmd_num_rows(),
+        .ga_done        (gp_ga_done),
+        .sl_cmd_valid   (gp_sl_valid),
+        .sl_cmd_src_base(),
+        .sl_cmd_dst_base(),
+        .sl_cmd_src_row_len(),
+        .sl_cmd_dst_row_len(),
+        .sl_cmd_start_offset(),
+        .sl_cmd_num_rows(),
+        .sl_done        (gp_sl_done),
+        .ct_cmd_valid   (gp_ct_valid),
+        .ct_cmd_src0_base(),
+        .ct_cmd_src1_base(),
+        .ct_cmd_dst_base(),
+        .ct_cmd_src0_row_len(),
+        .ct_cmd_src1_row_len(),
+        .ct_cmd_num_rows(),
+        .ct_done        (gp_ct_done),
+        .ap_cmd_valid   (gp_ap_valid),
+        .ap_cmd_src_base(),
+        .ap_cmd_dst_base(),
+        .ap_cmd_C       (),
+        .ap_cmd_H       (),
+        .ap_cmd_W       (),
+        .ap_cmd_kh      (),
+        .ap_cmd_kw      (),
+        .ap_cmd_sh      (),
+        .ap_cmd_sw      (),
+        .ap_done        (gp_ap_done),
+        .mp_cmd_valid   (gp_mp_valid),
+        .mp_cmd_src_base(),
+        .mp_cmd_dst_base(),
+        .mp_cmd_C       (),
+        .mp_cmd_H       (),
+        .mp_cmd_W       (),
+        .mp_cmd_kh      (),
+        .mp_cmd_kw      (),
+        .mp_cmd_sh      (),
+        .mp_cmd_sw      (),
+        .mp_done        (gp_mp_done),
+        .pd_cmd_valid   (gp_pd_valid),
+        .pd_cmd_src_base(),
+        .pd_cmd_dst_base(),
+        .pd_cmd_C       (),
+        .pd_cmd_H       (),
+        .pd_cmd_W       (),
+        .pd_cmd_pad_top (),
+        .pd_cmd_pad_bottom(),
+        .pd_cmd_pad_left(),
+        .pd_cmd_pad_right(),
+        .pd_done        (gp_pd_done),
+        .rz_cmd_valid   (gp_rz_valid),
+        .rz_cmd_src_base(),
+        .rz_cmd_dst_base(),
+        .rz_cmd_C       (),
+        .rz_cmd_in_H    (),
+        .rz_cmd_in_W    (),
+        .rz_cmd_out_H   (),
+        .rz_cmd_out_W   (),
+        .rz_done        (gp_rz_done),
+        .ca_cmd_valid   (gp_ca_valid),
+        .ca_cmd_src_base(),
+        .ca_cmd_dst_base(),
+        .ca_cmd_length  (),
+        .ca_cmd_src_dtype(),
+        .ca_cmd_dst_dtype(),
+        .ca_done        (gp_ca_done),
+        .dma_cmd_valid  (gp_dma_cmd_valid),
+        .dma_ddr_addr   (gp_dma_ddr_addr),
+        .dma_sram_addr  (gp_dma_sram_addr),
+        .dma_length     (gp_dma_length),
+        .dma_direction  (gp_dma_direction),
+        .dma_strided    (gp_dma_strided),
+        .dma_stride     (gp_dma_stride),
+        .dma_count      (gp_dma_count),
+        .dma_block_len  (gp_dma_block_len),
+        .dma_done       (gp_dma_done),
+        .ew_rd_en       (gp_ew_rd_en),
+        .ew_rd_addr     (gp_ew_rd_addr),
+        .ew_rd_data     (gp_ew_rd_data),
+        .ew_wr_en       (gp_ew_wr_en),
+        .ew_wr_addr     (gp_ew_wr_addr),
+        .ew_wr_data     (gp_ew_wr_data),
+        .ew_busy        (gp_ew_busy),
+        .perf_total_cycles(perf_total), .perf_gemm_cycles(perf_gemm), .perf_softmax_cycles(perf_softmax),
+        .perf_dma_cycles(perf_dma), .perf_reduce_cycles(perf_reduce), .perf_math_cycles(perf_math),
+        .perf_gather_cycles(perf_gather), .perf_slice_cycles(perf_slice), .perf_concat_cycles(perf_concat),
+        .perf_avgpool_cycles(perf_avgpool), .perf_ew_cycles(perf_ew), .perf_overlap_cycles(perf_overlap),
+        .perf_stall_cycles(perf_stall),
+        .graph_done     (graph_done),
+        .graph_busy     (graph_busy),
+        .graph_status   (graph_status_w),
+        .graph_pc       (graph_pc_w),
+        .graph_last_op  (graph_last_op_w)
+    );
+
+    // Engines that are not implemented in this build: acknowledge each graph
+    // command after a few cycles so the dispatcher keeps advancing.
+    engine_ack_stub u_gp_sm_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_sm_valid), .busy(), .done(gp_sm_done));
+    engine_ack_stub u_gp_re_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_re_valid), .busy(), .done(gp_re_done));
+    engine_ack_stub u_gp_me_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_me_valid), .busy(), .done(gp_me_done));
+    engine_ack_stub u_gp_ga_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_ga_valid), .busy(), .done(gp_ga_done));
+    engine_ack_stub u_gp_sl_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_sl_valid), .busy(), .done(gp_sl_done));
+    engine_ack_stub u_gp_ct_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_ct_valid), .busy(), .done(gp_ct_done));
+    engine_ack_stub u_gp_ap_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_ap_valid), .busy(), .done(gp_ap_done));
+    engine_ack_stub u_gp_mp_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_mp_valid), .busy(), .done(gp_mp_done));
+    engine_ack_stub u_gp_pd_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_pd_valid), .busy(), .done(gp_pd_done));
+    engine_ack_stub u_gp_rz_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_rz_valid), .busy(), .done(gp_rz_done));
+    engine_ack_stub u_gp_ca_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_ca_valid), .busy(), .done(gp_ca_done));
 
     // =========================================================================
     // Engine stubs: placeholder done signals for engines not yet fully wired
