@@ -722,8 +722,38 @@ class GraphCompiler:
             Mt0 = max(1, min(M, (self.tile_mt if self.tile_mt else min(M, 32)),
                             self.tile_max_dim))
             tiled_bias = has_bias and Mt0 > 1 and M > 1   # m_cur > 1 tiles
-            Mt, Nt, foot = self._tile_select(M, N, K, has_bias=has_bias,
-                                             tiled_bias=tiled_bias)
+            # K tiling (TNP-009 #2): when K exceeds the single-GEMM limit
+            # (tile_max_dim) - or the single-command tiles do not fit - split K
+            # into segments and accumulate across commands in the ACC SRAM
+            # (FLAG_ACC_NO_STORE = bit7 / FLAG_ACCUMULATE = bit5, t43 RTL).
+            # There is only one 16x16 accumulator, so every output tile is at
+            # most 16x16 and all K segments of a tile share that M/N.
+            ksplit = K > self.tile_max_dim
+            if not ksplit:
+                try:
+                    Mt, Nt, foot = self._tile_select(M, N, K, has_bias=has_bias,
+                                                     tiled_bias=tiled_bias)
+                except RuntimeError:
+                    ksplit = True
+            if ksplit:
+                Mt = min(16, M, self.tile_max_dim)
+                Nt = min(16, N, self.tile_max_dim)
+                Kseg_cap = min(self.tile_max_dim, K)
+                segs = []
+                k0 = 0
+                while k0 < K:
+                    ks = min(Kseg_cap, K - k0)
+                    segs.append((k0, ks))
+                    k0 += ks
+                m_max = min(Mt, M)
+                n_max = min(Nt, N)
+                foot = max(self._align16(m_max * ks) +
+                           self._align16(ks * n_max) +
+                           2 * self._align16(m_max * n_max)
+                           for (_, ks) in segs)
+                tiled_bias = has_bias and Mt > 1 and M > 1
+            else:
+                segs = None
             peak_sram = max(peak_sram, foot)
             self.sram_offset = peak_sram
 
@@ -765,75 +795,223 @@ class GraphCompiler:
             flags = GFLAG_REQUANT | GFLAG_TRANSPOSE_B
 
             n_tiles = 0
-            for m0 in range(0, M, Mt):
-                m_cur = min(Mt, M - m0)
-                # A_tile: rows m0.. of A [M,K]; the K columns are the full width
-                # so these rows are contiguous in DDR
-                a_td = self._add_tdesc(
-                    "T%d_A_m%d" % (gemm_idx, m0),
-                    tensor_ddr[in_name] + m0 * K, off_a, m_cur * K,
-                    [m_cur, K])
-                self._emit(encode_instr(OP_G_DMA_LOAD, src0=a_td))
+            nseg = 1
+            flags_seq = ['0x%02x' % flags]
+            a_source = 'rows (ddr_A + m0*K), contiguous'
+            b_layout = 'rows of W [N,K] + TRANSPOSE_B' if True else ''
+
+            if ksplit:
+                # -----------------------------------------------------------------
+                # K-split emission: per (m0,n0) 16x16 tile, nseg segments of
+                #   DMA_LOAD A chunk -> DMA_LOAD B chunk -> GEMM
+                # then bias EW_ADD / RELU / DMA_STORE once.
+                # A chunk: [m_cur][Kseg] contiguous -> pre-built chunk-major A
+                #   mirror in DDR when A is known at compile time (initializer
+                #   or the compiler-generated input); for runtime A (a hidden
+                #   layer) one DMA_LOAD per row.
+                # B chunk: weights are rearranged in DDR to K-major [Kseg][n_cur]
+                #   blocks, so TRANSPOSE_B is not set and one DMA_LOAD fetches
+                #   the whole chunk.
+                # -----------------------------------------------------------------
+                m_max = min(Mt, M)
+                n_max = min(Nt, N)
+                ks_max = max(ks for (_, ks) in segs)
+                off_a = 0
+                off_b = self._align16(m_max * ks_max)
+                off_c = off_b + self._align16(ks_max * n_max)
+                off_bias = off_c + self._align16(m_max * n_max)
+                nseg = len(segs)
+                shift = max(0, int(math.ceil(math.log2(max(K, 1)))))
+                imm0 = (1 & 0xFF) | ((shift & 0xFF) << 8)
+
+                # flags per segment: only the last stores (requant); first
+                # starts a new sum (NO_STORE, ACCUMULATE=0); middle adds and
+                # keeps the sum (ACCUMULATE|NO_STORE)
+                flags_seq = []
+                for si in range(nseg):
+                    fl = GFLAG_REQUANT
+                    if nseg > 1:
+                        if si > 0:
+                            fl |= 0x20          # FLAG_ACCUMULATE
+                        if si < nseg - 1:
+                            fl |= 0x80          # FLAG_ACC_NO_STORE
+                    flags_seq.append('0x%02x' % fl)
+
+                # A chunk-major mirror (compile-time-known A only)
+                a_known = in_name in quant_data
+                a_ktile_ddr = None
+                a_ktile_off = {}
+                if a_known:
+                    A_data = np.asarray(quant_data[in_name]).reshape(M, K).astype(np.int8)
+                    ablocks = bytearray()
+                    for m0 in range(0, M, Mt):
+                        m_cur = min(Mt, M - m0)
+                        for (k0, ks) in segs:
+                            a_ktile_off[(m0, k0)] = len(ablocks)
+                            ablocks += A_data[m0:m0 + m_cur, k0:k0 + ks].tobytes()
+                    a_name = in_name + '_ktile'
+                    if a_name not in self.ddr_allocs:
+                        a_ktile_ddr = self._alloc_ddr(a_name, bytes(ablocks))
+                    else:
+                        a_ktile_ddr = self.ddr_allocs[a_name][0]
+                    a_source = 'chunk-major DDR mirror [m_cur][Kseg]'
+                else:
+                    a_source = 'per-row DMA_LOAD (runtime A)'
+
+                # W K-major mirror: [K][N] -> blocks [Kseg][n_cur] per (n0, seg)
+                W_kn = np.asarray(quant_data[w_name]).reshape(N, K).astype(np.int8).T
+                wblocks = bytearray()
+                w_ktile_off = {}
                 for n0 in range(0, N, Nt):
                     n_cur = min(Nt, N - n0)
-                    # B_tile: rows n0.. of W [N,K] (transB=1), contiguous in DDR
-                    b_td = self._add_tdesc(
-                        "T%d_B_m%d_n%d" % (gemm_idx, m0, n0),
-                        self.ddr_allocs[w_name][0] + n0 * K, off_b, n_cur * K,
-                        [n_cur, K])
-                    self._emit(encode_instr(OP_G_DMA_LOAD, src0=b_td))
-                    # C_tile: [m_cur, n_cur] in SRAM
-                    c_td = self._add_tdesc(
-                        "T%d_C_m%d_n%d" % (gemm_idx, m0, n0),
-                        0, off_c, m_cur * n_cur, [m_cur, n_cur])
-                    self._emit(encode_instr(OP_G_GEMM, flags=flags,
-                                            src0=a_td, src1=b_td, dst=c_td,
-                                            imm0=imm0))
-                    # bias: broadcast tile [m_cur, n_cur] from DDR
-                    if bias_bcast_ddr is not None:
-                        if m_cur == 1:
-                            bs_td = self._add_tdesc(
-                                "T%d_Bb_m%d_n%d" % (gemm_idx, m0, n0),
-                                bias_bcast_ddr + m0 * N + n0, off_bias,
-                                n_cur, [1, n_cur])
-                            self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
-                        elif bias_tiled_ddr is not None:
-                            bs_td = self._add_tdesc(
-                                "T%d_Bb_m%d_n%d" % (gemm_idx, m0, n0),
-                                bias_tiled_ddr + bias_tile_off[(m0, n0)],
-                                off_bias, m_cur * n_cur, [m_cur, n_cur])
-                            self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
+                    for (k0, ks) in segs:
+                        w_ktile_off[(n0, k0)] = len(wblocks)
+                        wblocks += W_kn[k0:k0 + ks, n0:n0 + n_cur].tobytes()
+                w_kt_name = w_name + '_kn'
+                if w_kt_name not in self.ddr_allocs:
+                    w_ktile_ddr = self._alloc_ddr(w_kt_name, bytes(wblocks))
+                else:
+                    w_ktile_ddr = self.ddr_allocs[w_kt_name][0]
+                b_layout = 'K-major [Kseg][n_cur] mirror, no TRANSPOSE_B'
+
+                for m0 in range(0, M, Mt):
+                    m_cur = min(Mt, M - m0)
+                    for n0 in range(0, N, Nt):
+                        n_cur = min(Nt, N - n0)
+                        c_td = self._add_tdesc(
+                            "T%d_C_m%d_n%d" % (gemm_idx, m0, n0),
+                            0, off_c, m_cur * n_cur, [m_cur, n_cur])
+                        for si, (k0, ks) in enumerate(segs):
+                            if a_known:
+                                a_td = self._add_tdesc(
+                                    "T%d_A_m%d_k%d" % (gemm_idx, m0, k0),
+                                    a_ktile_ddr + a_ktile_off[(m0, k0)], off_a,
+                                    m_cur * ks, [m_cur, ks])
+                                self._emit(encode_instr(OP_G_DMA_LOAD, src0=a_td))
+                            else:
+                                for r in range(m_cur):
+                                    a_td = self._add_tdesc(
+                                        "T%d_A_m%d_k%d_r%d" % (gemm_idx, m0, k0, r),
+                                        tensor_ddr[in_name] + (m0 + r) * K + k0,
+                                        off_a + r * ks, ks, [1, ks])
+                                    self._emit(encode_instr(OP_G_DMA_LOAD, src0=a_td))
+                            b_td = self._add_tdesc(
+                                "T%d_B_n%d_k%d" % (gemm_idx, n0, k0),
+                                w_ktile_ddr + w_ktile_off[(n0, k0)], off_b,
+                                ks * n_cur, [ks, n_cur])
+                            self._emit(encode_instr(OP_G_DMA_LOAD, src0=b_td))
+                            self._emit(encode_instr(OP_G_GEMM,
+                                                    flags=int(flags_seq[si], 16),
+                                                    src0=a_td, src1=b_td,
+                                                    dst=c_td, imm0=imm0))
+                        # bias / relu / store once per output tile
+                        if bias_bcast_ddr is not None:
+                            if m_cur == 1:
+                                bs_td = self._add_tdesc(
+                                    "T%d_Bb_m%d_n%d" % (gemm_idx, m0, n0),
+                                    bias_bcast_ddr + m0 * N + n0, off_bias,
+                                    n_cur, [1, n_cur])
+                                self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
+                            elif bias_tiled_ddr is not None:
+                                bs_td = self._add_tdesc(
+                                    "T%d_Bb_m%d_n%d" % (gemm_idx, m0, n0),
+                                    bias_tiled_ddr + bias_tile_off[(m0, n0)],
+                                    off_bias, m_cur * n_cur, [m_cur, n_cur])
+                                self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
+                            else:
+                                for r in range(m_cur):
+                                    bs_td = self._add_tdesc(
+                                        "T%d_Bb_m%d_n%d_r%d" % (gemm_idx, m0, n0, r),
+                                        bias_bcast_ddr + (m0 + r) * N + n0,
+                                        off_bias + r * n_cur, n_cur, [1, n_cur])
+                                    self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
+                            self._emit(encode_instr(OP_G_EW_ADD, src0=c_td,
+                                                    src1=bs_td, dst=c_td))
+                        if fuse_relu:
+                            self._emit(encode_instr(OP_G_RELU, src0=c_td, dst=c_td))
+                        if n_cur == N:
+                            st_td = self._add_tdesc(
+                                "T%d_S_m%d_n%d" % (gemm_idx, m0, n0),
+                                out_ddr + m0 * N, off_c, m_cur * N, [m_cur, N])
+                            self._emit(encode_instr(OP_G_DMA_STORE, src0=st_td))
                         else:
                             for r in range(m_cur):
+                                st_td = self._add_tdesc(
+                                    "T%d_S_m%d_n%d_r%d" % (gemm_idx, m0, n0, r),
+                                    out_ddr + (m0 + r) * N + n0,
+                                    off_c + r * n_cur, n_cur, [1, n_cur])
+                                self._emit(encode_instr(OP_G_DMA_STORE, src0=st_td))
+                        n_tiles += 1
+            else:
+                for m0 in range(0, M, Mt):
+                    m_cur = min(Mt, M - m0)
+                    # A_tile: rows m0.. of A [M,K]; the K columns are the full width
+                    # so these rows are contiguous in DDR
+                    a_td = self._add_tdesc(
+                        "T%d_A_m%d" % (gemm_idx, m0),
+                        tensor_ddr[in_name] + m0 * K, off_a, m_cur * K,
+                        [m_cur, K])
+                    self._emit(encode_instr(OP_G_DMA_LOAD, src0=a_td))
+                    for n0 in range(0, N, Nt):
+                        n_cur = min(Nt, N - n0)
+                        # B_tile: rows n0.. of W [N,K] (transB=1), contiguous in DDR
+                        b_td = self._add_tdesc(
+                            "T%d_B_m%d_n%d" % (gemm_idx, m0, n0),
+                            self.ddr_allocs[w_name][0] + n0 * K, off_b, n_cur * K,
+                            [n_cur, K])
+                        self._emit(encode_instr(OP_G_DMA_LOAD, src0=b_td))
+                        # C_tile: [m_cur, n_cur] in SRAM
+                        c_td = self._add_tdesc(
+                            "T%d_C_m%d_n%d" % (gemm_idx, m0, n0),
+                            0, off_c, m_cur * n_cur, [m_cur, n_cur])
+                        self._emit(encode_instr(OP_G_GEMM, flags=flags,
+                                                src0=a_td, src1=b_td, dst=c_td,
+                                                imm0=imm0))
+                        # bias: broadcast tile [m_cur, n_cur] from DDR
+                        if bias_bcast_ddr is not None:
+                            if m_cur == 1:
                                 bs_td = self._add_tdesc(
-                                    "T%d_Bb_m%d_n%d_r%d" % (gemm_idx, m0, n0, r),
-                                    bias_bcast_ddr + (m0 + r) * N + n0,
-                                    off_bias + r * n_cur, n_cur, [1, n_cur])
+                                    "T%d_Bb_m%d_n%d" % (gemm_idx, m0, n0),
+                                    bias_bcast_ddr + m0 * N + n0, off_bias,
+                                    n_cur, [1, n_cur])
                                 self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
-                        self._emit(encode_instr(OP_G_EW_ADD, src0=c_td,
-                                                src1=bs_td, dst=c_td))
-                    if fuse_relu:
-                        self._emit(encode_instr(OP_G_RELU, src0=c_td, dst=c_td))
-                    # store C_tile back to DDR [M,N]
-                    if n_cur == N:
-                        # full-width tile: m_cur rows are contiguous in DDR
-                        st_td = self._add_tdesc(
-                            "T%d_S_m%d_n%d" % (gemm_idx, m0, n0),
-                            out_ddr + m0 * N, off_c, m_cur * N, [m_cur, N])
-                        self._emit(encode_instr(OP_G_DMA_STORE, src0=st_td))
-                        stores = 1
-                    else:
-                        # partial N tile: C in DDR is [M,N] row-major, so store
-                        # one row at a time (Nt bytes at ddr_C + (m0+r)*N + n0)
-                        stores = 0
-                        for r in range(m_cur):
+                            elif bias_tiled_ddr is not None:
+                                bs_td = self._add_tdesc(
+                                    "T%d_Bb_m%d_n%d" % (gemm_idx, m0, n0),
+                                    bias_tiled_ddr + bias_tile_off[(m0, n0)],
+                                    off_bias, m_cur * n_cur, [m_cur, n_cur])
+                                self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
+                            else:
+                                for r in range(m_cur):
+                                    bs_td = self._add_tdesc(
+                                        "T%d_Bb_m%d_n%d_r%d" % (gemm_idx, m0, n0, r),
+                                        bias_bcast_ddr + (m0 + r) * N + n0,
+                                        off_bias + r * n_cur, n_cur, [1, n_cur])
+                                    self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
+                            self._emit(encode_instr(OP_G_EW_ADD, src0=c_td,
+                                                    src1=bs_td, dst=c_td))
+                        if fuse_relu:
+                            self._emit(encode_instr(OP_G_RELU, src0=c_td, dst=c_td))
+                        # store C_tile back to DDR [M,N]
+                        if n_cur == N:
+                            # full-width tile: m_cur rows are contiguous in DDR
                             st_td = self._add_tdesc(
-                                "T%d_S_m%d_n%d_r%d" % (gemm_idx, m0, n0, r),
-                                out_ddr + (m0 + r) * N + n0,
-                                off_c + r * n_cur, n_cur, [1, n_cur])
+                                "T%d_S_m%d_n%d" % (gemm_idx, m0, n0),
+                                out_ddr + m0 * N, off_c, m_cur * N, [m_cur, N])
                             self._emit(encode_instr(OP_G_DMA_STORE, src0=st_td))
-                            stores += 1
-                    n_tiles += 1
+                            stores = 1
+                        else:
+                            # partial N tile: C in DDR is [M,N] row-major, so store
+                            # one row at a time (Nt bytes at ddr_C + (m0+r)*N + n0)
+                            stores = 0
+                            for r in range(m_cur):
+                                st_td = self._add_tdesc(
+                                    "T%d_S_m%d_n%d_r%d" % (gemm_idx, m0, n0, r),
+                                    out_ddr + (m0 + r) * N + n0,
+                                    off_c + r * n_cur, n_cur, [1, n_cur])
+                                self._emit(encode_instr(OP_G_DMA_STORE, src0=st_td))
+                                stores += 1
+                        n_tiles += 1
             m_blocks = int((M + Mt - 1) // Mt)
             n_blocks = int((N + Nt - 1) // Nt)
             tile_log.append({
@@ -849,6 +1027,12 @@ class GraphCompiler:
                 'fused_relu': bool(fuse_relu),
                 'store': ('contiguous' if Nt >= N else
                           ('per-row x%d' % int(min(Mt, N)) if Mt > 1 else 'per-row')),
+                'ksplit': bool(ksplit),
+                'k_segments': int(len(segs) if ksplit else 1),
+                'k_seg_sizes': ([int(ks) for (_, ks) in segs] if ksplit else [int(K)]),
+                'flags_seq': flags_seq,
+                'a_source': a_source,
+                'b_layout': b_layout,
             })
             gemm_idx += 1
 
