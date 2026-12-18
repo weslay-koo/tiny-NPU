@@ -97,6 +97,14 @@ module gemm_ctrl
     logic [15:0] r_M, r_N, r_K;
     logic        r_transpose_b;
     logic        r_do_requant;
+    // Cross-command K accumulation (one 16x16 output tile, the ACC SRAM):
+    //   ACCUMULATE   : the first K tile of this command adds into the ACC SRAM
+    //                  instead of overwriting it
+    //   ACC_NO_STORE : the last K tile writes the sum back to the ACC SRAM
+    //                  instead of requantizing/storing it to the byte SRAM
+    //   0/0 normal GEMM, 0/1 start a sum (keep it), 1/1 middle K segment,
+    //   1/0 last K segment (accumulate, then requant + store)
+    logic        r_accumulate, r_acc_no_store;
     logic [7:0]  r_scale, r_shift;
 
     // Effective dimensions for current tile (clamped to array size)
@@ -328,6 +336,12 @@ module gemm_ctrl
     wire multi_k = (k_tiles_r > TILE_W'(1));
     wire last_k_tile = (k_tile_r == k_tiles_r - TILE_W'(1));
     wire first_k_tile = (k_tile_r == TILE_W'(0));
+    // The ACC SRAM is used by multi-K commands and by any command with the
+    // accumulation flags; the plain single-K command keeps its direct path.
+    wire use_acc          = multi_k | r_accumulate | r_acc_no_store;
+    wire acc_first_write  = use_acc & first_k_tile & ~r_accumulate;   // overwrite ACC with this tile
+    wire acc_needs_read   = use_acc & ~acc_first_write;               // read-modify-write
+    wire acc_last_store   = use_acc & last_k_tile & ~r_acc_no_store; // requant + store to the byte SRAM
 
     // =========================================================================
     // Next-state logic
@@ -382,7 +396,7 @@ module gemm_ctrl
                 // Determine when store is complete based on K-tiling mode.
                 // The store is pipelined: a write only lands in PH_WR (PH_WR2),
                 // so completion is checked on the write beat of the last element.
-                if (!multi_k) begin
+                if (!use_acc) begin
                     if (r_dtype) begin
                         // FP16 single-K: 2 bytes per element
                         if (store_byte && store_row == m_eff - 5'd1 && store_col == n_eff - 5'd1)
@@ -393,13 +407,13 @@ module gemm_ctrl
                             state_next = ST_TILE_NEXT;
                     end
                 end else begin
-                    if (first_k_tile) begin
-                        // First K-tile: select beat + ACC write beat per element
+                    if (acc_first_write) begin
+                        // First K-tile without accumulation: select beat + ACC write beat
                         if (store_phase == PH_WR && store_row == m_eff - 5'd1 && store_col == n_eff - 5'd1)
                             state_next = ST_TILE_NEXT;
                     end else begin
-                        // Middle/last K-tiles: select, sum, write (+ second byte for FP16 last)
-                        if (r_dtype && last_k_tile) begin
+                        // Read-modify-write tiles: select, sum, write (+ second byte for FP16 last)
+                        if (r_dtype && acc_last_store) begin
                             if (store_phase == PH_WR2 && store_row == m_eff - 5'd1 && store_col == n_eff - 5'd1)
                                 state_next = ST_TILE_NEXT;
                         end else begin
@@ -509,7 +523,7 @@ module gemm_ctrl
             end
 
             ST_STORE: begin
-                if (!multi_k) begin
+                if (!use_acc) begin
                     // === Single K-tile ===
                     if (r_dtype) begin
                         // FP16: convert FP32 acc to FP16, write 2 bytes
@@ -523,8 +537,8 @@ module gemm_ctrl
                         sram_wr_addr = wr_addr_q;
                         sram_wr_data = wr_data_q;
                     end
-                end else if (first_k_tile) begin
-                    // === First K-tile of multi-K: write partial sum to ACC SRAM ===
+                end else if (acc_first_write) begin
+                    // === First K-tile without accumulation: write partial sum to ACC SRAM ===
                     acc_wr_en   = (store_phase == PH_WR);
                     acc_wr_addr = acc_addr_q;
                     acc_wr_data = acc_sel_q;
@@ -536,7 +550,7 @@ module gemm_ctrl
                         acc_rd_addr = acc_elem_addr;
                     end else if (store_phase == PH_WR || (store_phase == PH_WR2 && r_dtype)) begin
                         // Write beat(s): use the registered sum
-                        if (last_k_tile) begin
+                        if (acc_last_store) begin
                             if (r_dtype) begin
                                 sram_wr_en   = 1'b1;
                                 sram_wr_addr = wr_addr_q + {15'b0, store_byte};
@@ -578,6 +592,8 @@ module gemm_ctrl
             r_K           <= '0;
             r_transpose_b <= 1'b0;
             r_do_requant  <= 1'b0;
+            r_accumulate  <= 1'b0;
+            r_acc_no_store <= 1'b0;
             r_scale       <= '0;
             r_shift       <= '0;
             r_dtype       <= 1'b0;
@@ -657,6 +673,8 @@ module gemm_ctrl
                         r_K           <= cmd_K;
                         r_transpose_b <= cmd_flags[FLAG_TRANSPOSE_B];
                         r_do_requant  <= cmd_flags[FLAG_REQUANT];
+                        r_accumulate   <= cmd_flags[FLAG_ACCUMULATE];
+                        r_acc_no_store <= cmd_flags[FLAG_ACC_NO_STORE];
                         r_scale       <= cmd_imm[7:0];
                         r_shift       <= cmd_imm[15:8];
                         r_dtype       <= cmd_dtype;
@@ -895,7 +913,7 @@ module gemm_ctrl
                 end
 
                 ST_STORE: begin
-                    if (!multi_k && r_dtype) begin
+                    if (!use_acc && r_dtype) begin
                         // FP16 single K-tile: 2 bytes per element (unchanged flow)
                         if (!store_byte) begin
                             store_byte <= 1'b1;
@@ -926,19 +944,20 @@ module gemm_ctrl
                                 wr_addr_q <= c_tile_base + st_row_off_q + ({11'b0, store_col} << 1);
                             else
                                 wr_addr_q <= c_tile_base + st_row_off_q + {11'b0, store_col};
-                            if (multi_k && !first_k_tile)
+                            if (acc_needs_read)
                                 store_phase <= PH_SUM;   // ACC read data is valid next cycle
-                            else if (multi_k)
-                                store_phase <= PH_WR;    // first K-tile: partial sum goes to the ACC SRAM
+                            else if (use_acc)
+                                store_phase <= PH_WR;    // first tile without accumulation: sum goes to the ACC SRAM
                             else
                                 store_phase <= PH_PROD;
                         end else if (store_phase == PH_SUM) begin
                             // Sum beat: register partial sum
                             acc_sum_q   <= acc_rd_data + acc_sel_q;
-                            store_phase <= last_k_tile ? PH_PROD : PH_WR;   // middle tiles write the ACC SRAM directly
+                            // the last tile stores unless told to keep the sum in the ACC SRAM
+                            store_phase <= acc_last_store ? PH_PROD : PH_WR;
                         end else if (store_phase == PH_PROD) begin
                             // Product beat, stage 1: the four pair sums of acc * scale
-                            if (multi_k && !first_k_tile) begin
+                            if (acc_needs_read) begin
                                 acc_dq <= acc_sum_q;
                                 rq_s01_q <= rq_pair(acc_sum_q, r_scale[1:0], 0);
                                 rq_s23_q <= rq_pair(acc_sum_q, r_scale[3:2], 2);
@@ -972,7 +991,7 @@ module gemm_ctrl
                             store_phase <= PH_WR;
                         end else begin
                             // Write beat(s)
-                            if (multi_k && r_dtype && last_k_tile && store_phase == PH_WR) begin
+                            if (acc_last_store && r_dtype && store_phase == PH_WR) begin
                                 // FP16 last K-tile: low byte written, high byte next
                                 store_byte  <= 1'b1;
                                 store_phase <= PH_WR2;

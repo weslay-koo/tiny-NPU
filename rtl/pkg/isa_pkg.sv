@@ -37,8 +37,9 @@ package isa_pkg;
     parameter int FLAG_REQUANT     = 2;
     parameter int FLAG_RELU        = 3;
     parameter int FLAG_CAUSAL_MASK = 4;
-    parameter int FLAG_ACCUMULATE  = 5;
+    parameter int FLAG_ACCUMULATE  = 5;   // GEMM: add this command's K part into the ACC SRAM
     parameter int FLAG_PINGPONG    = 6;
+    parameter int FLAG_ACC_NO_STORE = 7;  // GEMM: leave the sum in the ACC SRAM, no requant/store
 
     // DMA sub-types (flags[2:0] for DMA_LOAD/DMA_STORE)
     parameter int DMA_ACT   = 0;
