@@ -492,12 +492,25 @@ class GraphCompiler:
     def _align16(v):
         return (v + 15) & ~15
 
-    def _tile_select(self, M, N, K):
+    def _tile_select(self, M, N, K, has_bias=True, tiled_bias=False):
         """Pick (Mt, Nt) for one Gemm: A_tile (Mt*K), B_tile (Nt*K), C_tile
         (Mt*Nt) and the bias tile (Mt*Nt) share fixed SRAM offsets and must fit
         in 64 KB.  Mt/Nt also stay inside the per-GEMM tile-counter limit
         (tile_max_dim; 240 for the 4-bit counters).  K is never tiled: the
-        hardware cannot accumulate across instructions."""
+        hardware cannot accumulate across instructions.
+
+        Descriptor budget: the tensor table holds 256 entries.  Each (m,n) tile
+        needs a B and a C descriptor plus (with M tiling, partial-N tiles) one
+        store descriptor per row, so a small Nt on a big batch can overflow the
+        table.  When the preferred Nt would exceed the budget, Nt is grown
+        (fewer n-tiles) as far as the SRAM footprint allows.
+
+        Cycle budget: the graph dispatcher raises GERR_TIMEOUT when one op waits
+        more than MAX_CYCLES_PER_OP = 1,000,000 cycles (graph_dispatch.sv), so a
+        single GEMM instruction must finish inside that window.  The estimate
+        below is calibrated on hw_emu measurements (~900 cycles per 16x16x16
+        tile for M=1, ~3,000 for a full tile with K accumulation) and, when a
+        tile would exceed CYCLE_BUDGET, the M tile is halved (Mt >= 16)."""
         max_dim = self.tile_max_dim
         if K > max_dim:
             raise RuntimeError(
@@ -506,22 +519,94 @@ class GraphCompiler:
                 % (K, max_dim))
         mt_pref = self.tile_mt if self.tile_mt else min(M, 32)
         nt_pref = self.tile_nt if self.tile_nt else min(N, 128)
-        Mt = max(1, min(M, mt_pref, max_dim))
-        nt = max(1, min(N, nt_pref, max_dim))
-        while nt >= 1:
+
+        def foot_of(Mt, nt):
             a = self._align16(Mt * K)
             b = self._align16(nt * K)
             c = self._align16(Mt * nt)
             bb = self._align16(Mt * nt)
-            foot = a + b + c + bb
-            ok = (foot <= 65536 - 1024 and
-                  Mt * K <= 0xFFFF and nt * K <= 0xFFFF and
-                  Mt * nt <= 0xFFFF)
-            if ok:
-                return Mt, nt, foot
-            nt = nt - 16 if nt > 16 else nt - 1
-        raise RuntimeError("tiled GEMM: cannot fit A/B/C/bias tiles for "
-                           "M=%d N=%d K=%d into 64 KB SRAM" % (M, N, K))
+            return a + b + c + bb
+
+        def fits(Mt, nt):
+            return (foot_of(Mt, nt) <= 65536 - 1024 and
+                    Mt * K <= 0xFFFF and nt * K <= 0xFFFF and
+                    Mt * nt <= 0xFFFF)
+
+        def td_est(Mt, nt):
+            n = (M + Mt - 1) // Mt          # one A descriptor per m-tile
+            for m0 in range(0, M, Mt):
+                m_cur = min(Mt, M - m0)
+                for n0 in range(0, N, nt):
+                    n_cur = min(nt, N - n0)
+                    n += 2                   # B, C
+                    if has_bias:
+                        if m_cur == 1 or tiled_bias:
+                            n += 1
+                        else:
+                            n += m_cur
+                    n += 1 if n_cur >= N else m_cur
+            return n
+
+        def instr_cost(m_cur, n_cur):
+            mt = (m_cur + 15) // 16
+            nt = (n_cur + 15) // 16
+            kt = (K + 15) // 16
+            c = 0
+            for mi in range(mt):
+                me = min(16, m_cur - 16 * mi)
+                for ni in range(nt):
+                    ne = min(16, n_cur - 16 * ni)
+                    for ki in range(kt):
+                        ke = min(16, K - 16 * ki)
+                        c += 3 * me * ke + 3 * ne * ke + 5 * me * ne + ke + 64
+            return c
+
+        def cycle_est(Mt, nt):
+            worst = 0
+            for m0 in range(0, M, Mt):
+                m_cur = min(Mt, M - m0)
+                for n0 in range(0, N, nt):
+                    n_cur = min(nt, N - n0)
+                    worst = max(worst, instr_cost(m_cur, n_cur))
+            return worst
+
+        TD_BUDGET = 256 - 8                   # leave room for input/output TDs
+        CYCLE_BUDGET = 850000                 # < MAX_CYCLES_PER_OP = 1,000,000
+        Mt = max(1, min(M, mt_pref, max_dim))
+        nt_pref_eff = max(1, min(N, nt_pref, max_dim))
+
+        while True:
+            nt = nt_pref_eff
+            while nt >= 1 and not fits(Mt, nt):
+                nt = nt - 16 if nt > 16 else nt - 1
+            if nt < 1:
+                raise RuntimeError("tiled GEMM: cannot fit A/B/C/bias tiles for "
+                                   "M=%d N=%d K=%d into 64 KB SRAM" % (M, N, K))
+            if td_est(Mt, nt) > TD_BUDGET:
+                nt2 = nt + 16
+                found = False
+                while nt2 <= min(N, max_dim):
+                    if fits(Mt, nt2) and td_est(Mt, nt2) <= TD_BUDGET:
+                        nt = nt2
+                        found = True
+                        break
+                    nt2 += 16
+                if not found:
+                    raise RuntimeError(
+                        "tiled GEMM: M=%d N=%d K=%d needs %d descriptors (> %d); "
+                        "raise --tile-mt or --tile-nt, or split the layer"
+                        % (M, N, K, td_est(Mt, nt), TD_BUDGET))
+            if cycle_est(Mt, nt) <= CYCLE_BUDGET:
+                return Mt, nt, foot_of(Mt, nt)
+            # one GEMM instruction would exceed the 1M-cycle per-op timeout:
+            # shrink the M tile (Mt >= 16) and retry with a fresh Nt fit
+            Mt2 = max(16, (Mt // 2) // 16 * 16) if Mt > 16 else 0
+            if Mt2 == 0 or Mt2 >= Mt:
+                raise RuntimeError(
+                    "tiled GEMM: M=%d N=%d K=%d cannot meet the 1M-cycle per-op "
+                    "budget at Mt=16 (est %d cycles); K is not tiled - split "
+                    "the layer" % (M, N, K, cycle_est(Mt, nt)))
+            Mt = Mt2
 
     def compile_tiled(self):
         """HBM-backed tiled compile.  Restricted to Gemm (+bias, +fused Relu)
@@ -623,15 +708,6 @@ class GraphCompiler:
             tensor_ddr[out_name] = out_ddr
             tensor_shapes[out_name] = (M, N)
 
-            # materialise the broadcast bias [M, N] once in DDR
-            bias_bcast_ddr = None
-            if bias_name and bias_name in quant_data:
-                bias_q = quant_data[bias_name].flatten().astype(np.int8)
-                bcast_name = bias_name + '_bcast'
-                if bcast_name not in self.ddr_allocs:
-                    self._alloc_ddr(bcast_name, np.tile(bias_q, M).tobytes())
-                bias_bcast_ddr = self.ddr_allocs[bcast_name][0]
-
             fuse_relu = False
             for nxt in consumers.get(out_name, []):
                 if nxt.op_type == 'Relu' and id(nxt) in relu_fused:
@@ -641,9 +717,42 @@ class GraphCompiler:
                     tensor_ddr[nxt.output[0]] = out_ddr
                     tensor_shapes[nxt.output[0]] = (M, N)
 
-            Mt, Nt, foot = self._tile_select(M, N, K)
+            # tile selection first: bias layout below depends on Mt / Nt
+            has_bias = bool(bias_name and bias_name in quant_data)
+            Mt0 = max(1, min(M, (self.tile_mt if self.tile_mt else min(M, 32)),
+                            self.tile_max_dim))
+            tiled_bias = has_bias and Mt0 > 1 and M > 1   # m_cur > 1 tiles
+            Mt, Nt, foot = self._tile_select(M, N, K, has_bias=has_bias,
+                                             tiled_bias=tiled_bias)
             peak_sram = max(peak_sram, foot)
             self.sram_offset = peak_sram
+
+            # broadcast bias [M, N] in DDR; with M tiling also a tile-major
+            # copy whose [m_cur, n_cur] blocks are contiguous so one DMA_LOAD
+            # fetches a whole bias tile
+            bias_bcast_ddr = None
+            bias_tiled_ddr = None
+            bias_tile_off = {}
+            if has_bias:
+                bias_q = quant_data[bias_name].flatten().astype(np.int8)
+                bcast = np.tile(bias_q, M).reshape(M, N).astype(np.int8)
+                bcast_name = bias_name + '_bcast'
+                if bcast_name not in self.ddr_allocs:
+                    self._alloc_ddr(bcast_name, bcast.tobytes())
+                bias_bcast_ddr = self.ddr_allocs[bcast_name][0]
+                if tiled_bias:
+                    blocks = bytearray()
+                    for m0 in range(0, M, Mt):
+                        m_cur = min(Mt, M - m0)
+                        for n0 in range(0, N, Nt):
+                            n_cur = min(Nt, N - n0)
+                            bias_tile_off[(m0, n0)] = len(blocks)
+                            blocks += bcast[m0:m0 + m_cur, n0:n0 + n_cur].tobytes()
+                    bt_name = bias_name + '_btile'
+                    if bt_name not in self.ddr_allocs:
+                        bias_tiled_ddr = self._alloc_ddr(bt_name, bytes(blocks))
+                    else:
+                        bias_tiled_ddr = self.ddr_allocs[bt_name][0]
 
             # fixed SRAM tile offsets, reused by every (m,n) tile of this Gemm
             off_a = 0
@@ -688,6 +797,12 @@ class GraphCompiler:
                                 bias_bcast_ddr + m0 * N + n0, off_bias,
                                 n_cur, [1, n_cur])
                             self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
+                        elif bias_tiled_ddr is not None:
+                            bs_td = self._add_tdesc(
+                                "T%d_Bb_m%d_n%d" % (gemm_idx, m0, n0),
+                                bias_tiled_ddr + bias_tile_off[(m0, n0)],
+                                off_bias, m_cur * n_cur, [m_cur, n_cur])
+                            self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
                         else:
                             for r in range(m_cur):
                                 bs_td = self._add_tdesc(
@@ -719,15 +834,21 @@ class GraphCompiler:
                             self._emit(encode_instr(OP_G_DMA_STORE, src0=st_td))
                             stores += 1
                     n_tiles += 1
+            m_blocks = int((M + Mt - 1) // Mt)
+            n_blocks = int((N + Nt - 1) // Nt)
             tile_log.append({
                 'gemm': gemm_idx, 'M': int(M), 'N': int(N), 'K': int(K),
                 'Mt': int(Mt), 'Nt': int(Nt),
-                'm_tiles': int((M + Mt - 1) // Mt),
-                'n_tiles': int((N + Nt - 1) // Nt),
+                'm_tiles': m_blocks, 'n_tiles': n_blocks,
+                'm_blocks': m_blocks, 'n_blocks': n_blocks,
                 'tile_sram_bytes': int(foot),
                 'bias': bias_bcast_ddr is not None,
+                'bias_tile': ('none' if bias_bcast_ddr is None else
+                              ('tiled' if bias_tiled_ddr is not None
+                               else ('row' if Mt > 1 else 'single'))),
                 'fused_relu': bool(fuse_relu),
-                'store': 'contiguous' if Nt >= N else 'per-row',
+                'store': ('contiguous' if Nt >= N else
+                          ('per-row x%d' % int(min(Mt, N)) if Mt > 1 else 'per-row')),
             })
             gemm_idx += 1
 
