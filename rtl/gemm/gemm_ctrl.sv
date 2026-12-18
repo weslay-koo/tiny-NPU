@@ -105,8 +105,13 @@ module gemm_ctrl
     // =========================================================================
     // Tile counters
     // =========================================================================
-    logic [3:0] m_tile_r, n_tile_r, k_tile_r;     // current tile indices
-    logic [3:0] m_tiles_r, n_tiles_r, k_tiles_r;  // total tiles per dimension
+    // Tile counters: 8 bits, so one GEMM may span up to 255 tiles per
+    // dimension (M, N, K up to 4080).  The practical limit is the 64 KB
+    // byte SRAM: A is M*K bytes, B is N*K (or K*N) bytes and C is M*N bytes,
+    // all of which must fit; e.g. K = 512 allows at most 8 m tiles.
+    localparam int TILE_W = 8;
+    logic [TILE_W-1:0] m_tile_r, n_tile_r, k_tile_r;     // current tile indices
+    logic [TILE_W-1:0] m_tiles_r, n_tiles_r, k_tiles_r;  // total tiles per dimension
 
     // Tile base addresses (precomputed in ST_TILE_SETUP)
     logic [15:0] a_tile_base, b_tile_base, c_tile_base;
@@ -320,9 +325,9 @@ module gemm_ctrl
     // =========================================================================
     // Helper: does this GEMM need multi-K-tile accumulation?
     // =========================================================================
-    wire multi_k = (k_tiles_r > 4'd1);
-    wire last_k_tile = (k_tile_r == k_tiles_r - 4'd1);
-    wire first_k_tile = (k_tile_r == 4'd0);
+    wire multi_k = (k_tiles_r > TILE_W'(1));
+    wire last_k_tile = (k_tile_r == k_tiles_r - TILE_W'(1));
+    wire first_k_tile = (k_tile_r == TILE_W'(0));
 
     // =========================================================================
     // Next-state logic
@@ -407,11 +412,11 @@ module gemm_ctrl
 
             ST_TILE_NEXT: begin
                 // Advance tile counters: inner=k, middle=n, outer=m
-                if (k_tile_r < k_tiles_r - 4'd1)
+                if (k_tile_r < k_tiles_r - TILE_W'(1))
                     state_next = ST_TILE_SETUP;
-                else if (n_tile_r < n_tiles_r - 4'd1)
+                else if (n_tile_r < n_tiles_r - TILE_W'(1))
                     state_next = ST_TILE_SETUP;
-                else if (m_tile_r < m_tiles_r - 4'd1)
+                else if (m_tile_r < m_tiles_r - TILE_W'(1))
                     state_next = ST_TILE_SETUP;
                 else
                     state_next = ST_DONE;
@@ -660,9 +665,9 @@ module gemm_ctrl
 
                 ST_SETUP: begin
                     // Compute tile counts
-                    m_tiles_r <= 4'((r_M + 16'd15) >> 4);
-                    n_tiles_r <= 4'((r_N + 16'd15) >> 4);
-                    k_tiles_r <= 4'((r_K + 16'd15) >> 4);
+                    m_tiles_r <= TILE_W'((r_M + 16'd15) >> 4);
+                    n_tiles_r <= TILE_W'((r_N + 16'd15) >> 4);
+                    k_tiles_r <= TILE_W'((r_K + 16'd15) >> 4);
                     // Reset tile counters
                     m_tile_r  <= '0;
                     n_tile_r  <= '0;
@@ -697,9 +702,9 @@ module gemm_ctrl
                 ST_TILE_SETUP: begin
                     // Compute per-tile effective dimensions
                     begin
-                        automatic logic [15:0] m_remain = r_M - {12'b0, m_tile_r} * 16'd16;
-                        automatic logic [15:0] n_remain = r_N - {12'b0, n_tile_r} * 16'd16;
-                        automatic logic [15:0] k_remain = r_K - {12'b0, k_tile_r} * 16'd16;
+                        automatic logic [15:0] m_remain = r_M - 16'(m_tile_r) * 16'd16;
+                        automatic logic [15:0] n_remain = r_N - 16'(n_tile_r) * 16'd16;
+                        automatic logic [15:0] k_remain = r_K - 16'(k_tile_r) * 16'd16;
                         m_eff <= (m_remain < 16) ? m_remain[4:0] : 5'd16;
                         n_eff <= (n_remain < 16) ? n_remain[4:0] : 5'd16;
                         k_eff <= (k_remain < 16) ? k_remain[4:0] : 5'd16;
@@ -709,8 +714,8 @@ module gemm_ctrl
                     // ST_SETUP (start values) and ST_TILE_NEXT (increments).
                     // INT8 and FP16 both step the output tile base, so a GEMM
                     // with M > 16 or N > 16 writes C[m][n] to dst + m*N + n.
-                    // Limits from the 4-bit tile counters: M, N <= 256; K is
-                    // limited by the K tile counter as well (K <= 240).
+                    // Limits: up to 255 tiles per dimension (8-bit counters);
+                    // the byte SRAM size bounds the real shapes (see TILE_W).
 
                     // Reset load/store counters
                     load_row    <= '0;
@@ -991,15 +996,15 @@ module gemm_ctrl
                     // Advance tile counters: inner=k, middle=n, outer=m.
                     // The tile bases follow the same order with plain additions
                     // (see the counter description near the declarations).
-                    if (k_tile_r < k_tiles_r - 4'd1) begin
-                        k_tile_r <= k_tile_r + 4'd1;
+                    if (k_tile_r < k_tiles_r - TILE_W'(1)) begin
+                        k_tile_r <= k_tile_r + TILE_W'(1);
                         // A: k term is k*16 (x2 in FP16); B depends on the layout
                         a_tile_base <= a_tile_base + n16_q;
                         b_tile_base <= b_tile_base + b_k_stride_q;
                     end else begin
                         k_tile_r <= '0;
-                        if (n_tile_r < n_tiles_r - 4'd1) begin
-                            n_tile_r <= n_tile_r + 4'd1;
+                        if (n_tile_r < n_tiles_r - TILE_W'(1)) begin
+                            n_tile_r <= n_tile_r + TILE_W'(1);
                             // k index restarts: reload the k = 0 values
                             b_n_q      <= b_n_q + b_n_stride_q;
                             b_tile_base <= b_n_q + b_n_stride_q;
@@ -1008,8 +1013,8 @@ module gemm_ctrl
                             a_tile_base <= a_n_q;
                         end else begin
                             n_tile_r <= '0;
-                            if (m_tile_r < m_tiles_r - 4'd1) begin
-                                m_tile_r <= m_tile_r + 4'd1;
+                            if (m_tile_r < m_tiles_r - TILE_W'(1)) begin
+                                m_tile_r <= m_tile_r + TILE_W'(1);
                                 // k and n indices restart
                                 a_m_q       <= a_m_q + s_k_q;
                                 a_n_q       <= a_m_q + s_k_q;

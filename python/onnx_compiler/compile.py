@@ -240,7 +240,19 @@ class MemoryPlanner:
 # Compiler
 # =========================================================================
 class GraphCompiler:
-    def __init__(self, model_path, use_reuse=True):
+    def __init__(self, model_path, use_reuse=True, tiled=False,
+                 tile_mt=None, tile_nt=None, tile_max_dim=240):
+        # TNP-008 (t39): HBM-backed tiling mode for models whose tensors do not
+        # fit in the 64 KB on-chip data SRAM.  When tiled=True compile() takes
+        # compile_tiled(): every tensor lives in DDR, GEMMs are split along M
+        # and N into tiles that share fixed SRAM offsets, and each C tile is
+        # written back to DDR with row-wise DMA_STORE.  The default (tiled=False)
+        # path is untouched.
+        self.tiled = tiled
+        self.tile_mt = tile_mt        # preferred M tile (None -> auto)
+        self.tile_nt = tile_nt        # preferred N tile (None -> auto/128)
+        self.tile_max_dim = tile_max_dim  # single-GEMM tile-counter limit
+        self.tiling_info = None
         self.model = onnx.load(model_path)
         self.model = shape_inference.infer_shapes(self.model)
         self.graph = self.model.graph
@@ -339,6 +351,8 @@ class GraphCompiler:
 
     def compile(self):
         """Main compilation pipeline."""
+        if self.tiled:
+            return self.compile_tiled()
         # 1. Topological sort (ONNX graph is already sorted)
         ops = list(self.graph.node)
 
@@ -469,6 +483,281 @@ class GraphCompiler:
         # 9. Compute golden output
         golden = self._compute_golden(ops, quant_data, current_data, tensor_shapes)
 
+        return golden
+
+    # =====================================================================
+    # TNP-008 (t39): tiled (HBM-backed) compilation for > 64 KB models
+    # =====================================================================
+    @staticmethod
+    def _align16(v):
+        return (v + 15) & ~15
+
+    def _tile_select(self, M, N, K):
+        """Pick (Mt, Nt) for one Gemm: A_tile (Mt*K), B_tile (Nt*K), C_tile
+        (Mt*Nt) and the bias tile (Mt*Nt) share fixed SRAM offsets and must fit
+        in 64 KB.  Mt/Nt also stay inside the per-GEMM tile-counter limit
+        (tile_max_dim; 240 for the 4-bit counters).  K is never tiled: the
+        hardware cannot accumulate across instructions."""
+        max_dim = self.tile_max_dim
+        if K > max_dim:
+            raise RuntimeError(
+                "tiled GEMM: K=%d exceeds the single-GEMM limit %d (4-bit tile "
+                "counters; enable an 8-bit-counter RTL for larger K)"
+                % (K, max_dim))
+        mt_pref = self.tile_mt if self.tile_mt else min(M, 32)
+        nt_pref = self.tile_nt if self.tile_nt else min(N, 128)
+        Mt = max(1, min(M, mt_pref, max_dim))
+        nt = max(1, min(N, nt_pref, max_dim))
+        while nt >= 1:
+            a = self._align16(Mt * K)
+            b = self._align16(nt * K)
+            c = self._align16(Mt * nt)
+            bb = self._align16(Mt * nt)
+            foot = a + b + c + bb
+            ok = (foot <= 65536 - 1024 and
+                  Mt * K <= 0xFFFF and nt * K <= 0xFFFF and
+                  Mt * nt <= 0xFFFF)
+            if ok:
+                return Mt, nt, foot
+            nt = nt - 16 if nt > 16 else nt - 1
+        raise RuntimeError("tiled GEMM: cannot fit A/B/C/bias tiles for "
+                           "M=%d N=%d K=%d into 64 KB SRAM" % (M, N, K))
+
+    def compile_tiled(self):
+        """HBM-backed tiled compile.  Restricted to Gemm (+bias, +fused Relu)
+        chains -- the shape of the large MLP models this mode targets."""
+        ops = list(self.graph.node)
+
+        # 1. Quantize initializers (same rule as the default path)
+        quant_data = {}
+        for name, arr in self.initializers.items():
+            if arr.dtype in (np.float32, np.float64):
+                q, scale = quantize_int8(arr.flatten().astype(np.float32))
+                quant_data[name] = q.reshape(arr.shape)
+                self.quant_scales[name] = scale
+            elif arr.dtype == np.int64:
+                quant_data[name] = arr
+                self.quant_scales[name] = 1.0
+            else:
+                quant_data[name] = arr
+                self.quant_scales[name] = 1.0
+
+        # 2. DDR for weights/biases
+        for name, arr in quant_data.items():
+            if arr.dtype == np.int64:
+                continue
+            self._alloc_ddr(name, arr.astype(np.int8).tobytes())
+
+        # 3. DDR for the graph input (same deterministic pattern as default)
+        input_name = self.graph.input[0].name
+        input_shape = self.shapes.get(input_name, (1,))
+        input_size = int(np.prod(input_shape))
+        np.random.seed(99)
+        input_fp = np.random.randn(*input_shape).astype(np.float32) * 0.5
+        input_q, input_scale = quantize_int8(input_fp)
+        self.quant_scales[input_name] = input_scale
+        quant_data[input_name] = input_q
+        input_ddr = self._alloc_ddr(input_name, input_q.tobytes())
+        tensor_shapes = dict(self.shapes)
+        tensor_ddr = {input_name: input_ddr}
+        self._add_tdesc(input_name, input_ddr, 0, input_size,
+                        list(input_shape), len(input_shape))
+
+        # 4. Which Relu nodes can be fused into the producing Gemm's tiles?
+        consumers = {}
+        for op in ops:
+            for nm in op.input:
+                consumers.setdefault(nm, []).append(op)
+        producers = {}
+        for op in ops:
+            if op.op_type == 'Gemm':
+                producers[op.output[0]] = op
+        relu_fused = set()
+        for op in ops:
+            if op.op_type == 'Relu':
+                src = op.input[0]
+                if (src in producers and
+                        len(consumers.get(src, [])) == 1):
+                    relu_fused.add(id(op))
+
+        output_name = self.graph.output[0].name
+        peak_sram = 0
+        gemm_idx = 0
+        tile_log = []
+
+        for op in ops:
+            if op.op_type == 'Relu':
+                if id(op) in relu_fused:
+                    continue
+                raise RuntimeError(
+                    "tiled mode supports Relu only directly after a Gemm")
+            if op.op_type != 'Gemm':
+                raise RuntimeError(
+                    "tiled mode supports only Gemm/Relu (got %s)" % op.op_type)
+
+            in_name = op.input[0]
+            w_name = op.input[1]
+            bias_name = op.input[2] if len(op.input) > 2 else None
+            out_name = op.output[0]
+            transB = 0
+            for attr in op.attribute:
+                if attr.name == 'transB':
+                    transB = attr.i
+            W = quant_data[w_name]
+            if transB:
+                N, K = W.shape
+            else:
+                K, N = W.shape
+            in_shape = tensor_shapes.get(in_name, (1, K))
+            M = in_shape[0] if len(in_shape) > 1 else 1
+            if not transB:
+                raise RuntimeError(
+                    "tiled mode expects transB=1 weights (got transB=0)")
+
+            # output DDR: graph output goes to the IO base, intermediates to
+            # the data region (zero-filled in ddr_image; the kernel writes them)
+            if out_name == output_name:
+                out_ddr = DDR_GRAPH_IO_BASE
+            else:
+                out_ddr = self._alloc_ddr(out_name, b'\x00' * (M * N))
+            tensor_ddr[out_name] = out_ddr
+            tensor_shapes[out_name] = (M, N)
+
+            # materialise the broadcast bias [M, N] once in DDR
+            bias_bcast_ddr = None
+            if bias_name and bias_name in quant_data:
+                bias_q = quant_data[bias_name].flatten().astype(np.int8)
+                bcast_name = bias_name + '_bcast'
+                if bcast_name not in self.ddr_allocs:
+                    self._alloc_ddr(bcast_name, np.tile(bias_q, M).tobytes())
+                bias_bcast_ddr = self.ddr_allocs[bcast_name][0]
+
+            fuse_relu = False
+            for nxt in consumers.get(out_name, []):
+                if nxt.op_type == 'Relu' and id(nxt) in relu_fused:
+                    fuse_relu = True
+                    # fused in place: the Relu output uses the same DDR as the
+                    # Gemm output (relu is applied on the C tile before store)
+                    tensor_ddr[nxt.output[0]] = out_ddr
+                    tensor_shapes[nxt.output[0]] = (M, N)
+
+            Mt, Nt, foot = self._tile_select(M, N, K)
+            peak_sram = max(peak_sram, foot)
+            self.sram_offset = peak_sram
+
+            # fixed SRAM tile offsets, reused by every (m,n) tile of this Gemm
+            off_a = 0
+            off_b = self._align16(Mt * K)
+            off_c = off_b + self._align16(Nt * K)
+            off_bias = off_c + self._align16(Mt * Nt)
+
+            shift = max(0, int(math.ceil(math.log2(max(K, 1)))))
+            imm0 = (1 & 0xFF) | ((shift & 0xFF) << 8)
+            flags = GFLAG_REQUANT | GFLAG_TRANSPOSE_B
+
+            n_tiles = 0
+            for m0 in range(0, M, Mt):
+                m_cur = min(Mt, M - m0)
+                # A_tile: rows m0.. of A [M,K]; the K columns are the full width
+                # so these rows are contiguous in DDR
+                a_td = self._add_tdesc(
+                    "T%d_A_m%d" % (gemm_idx, m0),
+                    tensor_ddr[in_name] + m0 * K, off_a, m_cur * K,
+                    [m_cur, K])
+                self._emit(encode_instr(OP_G_DMA_LOAD, src0=a_td))
+                for n0 in range(0, N, Nt):
+                    n_cur = min(Nt, N - n0)
+                    # B_tile: rows n0.. of W [N,K] (transB=1), contiguous in DDR
+                    b_td = self._add_tdesc(
+                        "T%d_B_m%d_n%d" % (gemm_idx, m0, n0),
+                        self.ddr_allocs[w_name][0] + n0 * K, off_b, n_cur * K,
+                        [n_cur, K])
+                    self._emit(encode_instr(OP_G_DMA_LOAD, src0=b_td))
+                    # C_tile: [m_cur, n_cur] in SRAM
+                    c_td = self._add_tdesc(
+                        "T%d_C_m%d_n%d" % (gemm_idx, m0, n0),
+                        0, off_c, m_cur * n_cur, [m_cur, n_cur])
+                    self._emit(encode_instr(OP_G_GEMM, flags=flags,
+                                            src0=a_td, src1=b_td, dst=c_td,
+                                            imm0=imm0))
+                    # bias: broadcast tile [m_cur, n_cur] from DDR
+                    if bias_bcast_ddr is not None:
+                        if m_cur == 1:
+                            bs_td = self._add_tdesc(
+                                "T%d_Bb_m%d_n%d" % (gemm_idx, m0, n0),
+                                bias_bcast_ddr + m0 * N + n0, off_bias,
+                                n_cur, [1, n_cur])
+                            self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
+                        else:
+                            for r in range(m_cur):
+                                bs_td = self._add_tdesc(
+                                    "T%d_Bb_m%d_n%d_r%d" % (gemm_idx, m0, n0, r),
+                                    bias_bcast_ddr + (m0 + r) * N + n0,
+                                    off_bias + r * n_cur, n_cur, [1, n_cur])
+                                self._emit(encode_instr(OP_G_DMA_LOAD, src0=bs_td))
+                        self._emit(encode_instr(OP_G_EW_ADD, src0=c_td,
+                                                src1=bs_td, dst=c_td))
+                    if fuse_relu:
+                        self._emit(encode_instr(OP_G_RELU, src0=c_td, dst=c_td))
+                    # store C_tile back to DDR [M,N]
+                    if n_cur == N:
+                        # full-width tile: m_cur rows are contiguous in DDR
+                        st_td = self._add_tdesc(
+                            "T%d_S_m%d_n%d" % (gemm_idx, m0, n0),
+                            out_ddr + m0 * N, off_c, m_cur * N, [m_cur, N])
+                        self._emit(encode_instr(OP_G_DMA_STORE, src0=st_td))
+                        stores = 1
+                    else:
+                        # partial N tile: C in DDR is [M,N] row-major, so store
+                        # one row at a time (Nt bytes at ddr_C + (m0+r)*N + n0)
+                        stores = 0
+                        for r in range(m_cur):
+                            st_td = self._add_tdesc(
+                                "T%d_S_m%d_n%d_r%d" % (gemm_idx, m0, n0, r),
+                                out_ddr + (m0 + r) * N + n0,
+                                off_c + r * n_cur, n_cur, [1, n_cur])
+                            self._emit(encode_instr(OP_G_DMA_STORE, src0=st_td))
+                            stores += 1
+                    n_tiles += 1
+            tile_log.append({
+                'gemm': gemm_idx, 'M': int(M), 'N': int(N), 'K': int(K),
+                'Mt': int(Mt), 'Nt': int(Nt),
+                'm_tiles': int((M + Mt - 1) // Mt),
+                'n_tiles': int((N + Nt - 1) // Nt),
+                'tile_sram_bytes': int(foot),
+                'bias': bias_bcast_ddr is not None,
+                'fused_relu': bool(fuse_relu),
+                'store': 'contiguous' if Nt >= N else 'per-row',
+            })
+            gemm_idx += 1
+
+        # graph output descriptor (host reads ddr_addr/size_bytes from it)
+        out_shape = tensor_shapes.get(output_name, (1, 1))
+        out_size = int(np.prod(out_shape))
+        self._add_tdesc(output_name, DDR_GRAPH_IO_BASE, 0, out_size,
+                        list(out_shape), len(out_shape))
+
+        self._emit(encode_instr(OP_G_END))
+        if len(self.instructions) > 1024:
+            raise RuntimeError(
+                "tiled program has %d instructions (program SRAM holds 1024)"
+                % len(self.instructions))
+        if len(self.tdesc_list) > 256:
+            raise RuntimeError(
+                "tiled program has %d descriptors (tensor table holds 256)"
+                % len(self.tdesc_list))
+
+        self.tiling_info = {
+            'enabled': True,
+            'max_dim': int(self.tile_max_dim),
+            'peak_tile_sram_bytes': int(peak_sram),
+            'num_instructions': len(self.instructions),
+            'num_descriptors': len(self.tdesc_list),
+            'gemms': tile_log,
+        }
+        self.sram_offset = peak_sram
+
+        golden = self._compute_golden(ops, quant_data, {}, tensor_shapes)
         return golden
 
     def _lower_gemm(self, op, quant_data, current_data, tensor_shapes):
@@ -1842,6 +2131,8 @@ class GraphCompiler:
             'sram_allocs': {k: {'offset': v[0], 'size': v[1]}
                            for k, v in self.sram_allocs.items()},
         }
+        if self.tiling_info is not None:
+            manifest['tiling'] = self.tiling_info
         manifest_path = os.path.join(outdir, 'manifest.json')
         with open(manifest_path, 'w') as f:
             json.dump(manifest, f, indent=2)
@@ -1854,6 +2145,15 @@ def main():
     parser.add_argument('--outdir', default='build/graph', help='Output directory')
     parser.add_argument('--no-reuse', action='store_true',
                        help='Disable memory planner (use bump allocator)')
+    parser.add_argument('--tile', action='store_true',
+                       help='HBM-backed tiled mode for tensors > 64 KB SRAM '
+                            '(Gemm/Relu chains only)')
+    parser.add_argument('--tile-mt', type=int, default=None,
+                       help='Preferred M tile (default: min(M,32))')
+    parser.add_argument('--tile-nt', type=int, default=None,
+                       help='Preferred N tile (default: min(N,128))')
+    parser.add_argument('--tile-max-dim', type=int, default=240,
+                       help='Single-GEMM M/N/K limit (240 for 4-bit tile counters)')
     args = parser.parse_args()
 
     print(f"=== ONNX Compiler ===")
@@ -1861,7 +2161,10 @@ def main():
     print(f"Output: {args.outdir}")
     print(f"Memory reuse: {'disabled' if args.no_reuse else 'enabled'}")
 
-    compiler = GraphCompiler(args.model, use_reuse=not args.no_reuse)
+    compiler = GraphCompiler(args.model, use_reuse=not args.no_reuse,
+                             tiled=args.tile, tile_mt=args.tile_mt,
+                             tile_nt=args.tile_nt,
+                             tile_max_dim=args.tile_max_dim)
     golden = compiler.compile()
 
     print(f"\nCompilation results:")
@@ -1874,6 +2177,16 @@ def main():
         if no_reuse > 0:
             reduction = 100.0 * (1.0 - with_reuse / no_reuse)
             print(f"  Peak SRAM: {with_reuse}b with reuse vs {no_reuse}b without ({reduction:.0f}% reduction)")
+    if compiler.tiling_info is not None:
+        ti = compiler.tiling_info
+        print(f"  TILING: peak tile SRAM {ti['peak_tile_sram_bytes']} bytes, "
+              f"{ti['num_instructions']} instructions, "
+              f"{ti['num_descriptors']} descriptors")
+        for g in ti['gemms']:
+            print(f"    gemm{g['gemm']}: M={g['M']} N={g['N']} K={g['K']} -> "
+                  f"Mt={g['Mt']} Nt={g['Nt']} "
+                  f"({g['m_tiles']}x{g['n_tiles']} tiles, {g['tile_sram_bytes']} B, "
+                  f"bias={g['bias']}, relu={g['fused_relu']}, store={g['store']})")
     print(f"  Golden shape: {golden.shape}")
 
     compiler.write_outputs(args.outdir, golden)
