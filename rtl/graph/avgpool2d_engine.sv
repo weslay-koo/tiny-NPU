@@ -42,13 +42,19 @@ module avgpool2d_engine #(
     // =========================================================================
     // FSM states
     // =========================================================================
-    typedef enum logic [2:0] {
-        AP_IDLE      = 3'd0,
-        AP_READ      = 3'd1,
-        AP_SRAM_WAIT = 3'd2,
-        AP_ACCUM     = 3'd3,
-        AP_WRITE     = 3'd4,
-        AP_DONE      = 3'd5
+    typedef enum logic [3:0] {
+        AP_IDLE      = 4'd0,
+        AP_READ      = 4'd1,
+        AP_SRAM_WAIT = 4'd2,
+        AP_ACCUM     = 4'd3,
+        AP_ACCUM2    = 4'd11,  // accumulate the registered value (SRAM output not in the adder)
+        AP_WRITE     = 4'd4,
+        AP_DONE      = 4'd5,
+        AP_SETUP_Y   = 4'd6,   // out_h = (H - kh) / sh + 1, multi-cycle divider
+        AP_SETUP_X   = 4'd7,   // out_w = (W - kw) / sw + 1
+        AP_DIV       = 4'd8,   // mean = (acc + area/2) / area
+        AP_PIX_INIT  = 4'd9,   // per output pixel: oh*sh, ow*sw (registered)
+        AP_PIX_INIT2 = 4'd10   // per output pixel: row/col offsets (one multiply each)
     } ap_state_t;
 
     ap_state_t r_state, w_state;
@@ -86,13 +92,58 @@ module avgpool2d_engine #(
     // =========================================================================
     // FSM next-state logic
     // =========================================================================
+    // Mean computation and output dimensions use a multi-cycle divider: a
+    // fabric '/' was the longest path of the whole kernel (23 ns at 300 MHz).
+    logic        div_start, div_busy, div_done, div_wait;
+    logic [31:0] div_quotient, div_dividend;
+    logic [15:0] div_divisor;
+    logic [15:0] r_div_a, r_div_b;          // setup dividends: H - kh, W - kw
+    logic [15:0] r_oh_sh_q, r_ow_sw_q;      // oh*sh, ow*sw for the current pixel
+    logic [7:0]  r_val_q;                  // SRAM value, registered before the accumulate
+    logic [15:0] r_row_q, r_col_q;          // (oh*sh + ky)*W and ow*sw + kx (registered)
+    logic [15:0] r_c_out_q, r_oh_out_q;      // c * out_channel_stride and oh * out_w (registered)
+    logic [15:0] r_c_base_q;               // c * channel_stride (registered)
+    logic signed [31:0] w_mean;
+    logic signed [31:0] w_sum;              // acc + area/2 (signed)
+    logic        r_sum_neg;                 // the sum was negative: negate the quotient
+    logic [31:0] w_sum_abs;
+
+    assign w_sum        = r_acc + $signed({16'd0, r_pool_area[15:1]});   // rounding bias area/2
+    assign w_sum_abs    = w_sum[31] ? (~w_sum + 32'd1) : w_sum;
+    assign div_dividend = (r_state == AP_DIV)   ? w_sum_abs
+                        : (r_state == AP_SETUP_X) ? {16'd0, r_div_b}
+                        :                          {16'd0, r_div_a};
+    assign div_divisor  = (r_state == AP_DIV)   ? r_pool_area
+                        : (r_state == AP_SETUP_X) ? r_sw : r_sh;
+    assign div_start    = (r_state == AP_DIV || r_state == AP_SETUP_Y || r_state == AP_SETUP_X) && !div_busy && !div_wait;
+    assign w_mean       = r_sum_neg ? -$signed(div_quotient) : $signed(div_quotient);
+
+    div_seq #(.DW(32), .WW(16)) u_div (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .start    (div_start),
+        .dividend (div_dividend),
+        .divisor  (div_divisor),
+        .busy     (div_busy),
+        .done     (div_done),
+        .quotient (div_quotient)
+    );
+
     always_comb begin
         w_state = r_state;
         case (r_state)
             AP_IDLE: begin
                 if (cmd_valid)
-                    w_state = AP_READ;
+                    w_state = AP_SETUP_Y;
             end
+            AP_SETUP_Y: begin
+                if (div_done) w_state = AP_SETUP_X;
+            end
+            AP_SETUP_X: begin
+                if (div_done) w_state = AP_PIX_INIT;
+            end
+            AP_PIX_INIT:  w_state = AP_PIX_INIT2;
+            AP_PIX_INIT2: w_state = AP_READ;
             AP_READ: begin
                 // SRAM read issued this cycle; need 1 wait cycle for registered output
                 w_state = AP_SRAM_WAIT;
@@ -101,12 +152,16 @@ module avgpool2d_engine #(
                 // SRAM registered output now valid at start of next state
                 w_state = AP_ACCUM;
             end
-            AP_ACCUM: begin
-                // Accumulate current element, check if kernel traversal complete
-                if (r_ky + 16'd1 >= {8'd0, r_kh} && r_kx + 16'd1 >= {8'd0, r_kw})
-                    w_state = AP_WRITE;  // kernel done, go write mean
+            AP_ACCUM:  w_state = AP_ACCUM2;
+            AP_ACCUM2: begin
+                // r_ky / r_kx were advanced in AP_ACCUM: the kernel is done when ky has reached kh
+                if (r_ky >= {8'd0, r_kh})
+                    w_state = AP_DIV;    // kernel done, divide for the mean
                 else
                     w_state = AP_READ;   // more kernel elements to read
+            end
+            AP_DIV: begin
+                if (div_done) w_state = AP_WRITE;
             end
             AP_WRITE: begin
                 // Write result, advance to next output pixel or finish
@@ -115,7 +170,7 @@ module avgpool2d_engine #(
                 if (r_ow + 16'd1 >= r_out_w && r_oh + 16'd1 >= r_out_h && r_c + 16'd1 >= r_C)
                     w_state = AP_DONE;
                 else
-                    w_state = AP_READ;
+                    w_state = AP_PIX_INIT;
             end
             AP_DONE: begin
                 w_state = AP_IDLE;
@@ -127,17 +182,16 @@ module avgpool2d_engine #(
     // =========================================================================
     // FSM registered outputs
     // =========================================================================
-    // Mean computation wires
-    logic signed [31:0] w_mean;
-    logic signed [31:0] w_pool_area_signed;
-    logic signed [31:0] w_rounding_bias;
-
-    assign w_pool_area_signed = $signed({{16{1'b0}}, r_pool_area});
-    assign w_rounding_bias    = w_pool_area_signed >>> 1; // pool_area / 2
-    assign w_mean             = (r_acc + w_rounding_bias) / w_pool_area_signed;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            r_oh_sh_q <= 16'd0;
+            r_c_out_q <= 16'd0;
+            r_c_base_q <= 16'd0;
+            r_oh_out_q <= 16'd0;
+            r_ow_sw_q <= 16'd0;
+            r_row_q   <= 16'd0;
+            r_col_q   <= 16'd0;
             r_state             <= AP_IDLE;
             r_src_base          <= 16'h0000;
             r_dst_base          <= 16'h0000;
@@ -159,6 +213,8 @@ module avgpool2d_engine #(
             r_ky                <= 16'h0000;
             r_kx                <= 16'h0000;
             r_acc               <= 32'sh0000_0000;
+            r_sum_neg           <= 1'b0;
+            div_wait            <= 1'b0;
             sram_rd_en          <= 1'b0;
             sram_rd_addr        <= '0;
             sram_wr_en          <= 1'b0;
@@ -185,13 +241,16 @@ module avgpool2d_engine #(
                         r_sh                <= cmd_sh;
                         r_sw                <= cmd_sw;
 
-                        // Precompute dimensions
-                        r_out_h             <= (cmd_H - {8'd0, cmd_kh}) / {8'd0, cmd_sh} + 16'd1;
-                        r_out_w             <= (cmd_W - {8'd0, cmd_kw}) / {8'd0, cmd_sw} + 16'd1;
+                        // Output dimensions are divided in AP_SETUP_Y / AP_SETUP_X
+                        r_div_a             <= cmd_H - {8'd0, cmd_kh};
+                        r_div_b             <= cmd_W - {8'd0, cmd_kw};
                         r_channel_stride    <= cmd_H * cmd_W;
-                        r_out_channel_stride <= ((cmd_H - {8'd0, cmd_kh}) / {8'd0, cmd_sh} + 16'd1) *
-                                                ((cmd_W - {8'd0, cmd_kw}) / {8'd0, cmd_sw} + 16'd1);
                         r_pool_area         <= {8'd0, cmd_kh} * {8'd0, cmd_kw};
+                        div_wait            <= 1'b0;
+                        // per-command start: derived address offsets start from zero
+                        r_c_base_q <= 16'd0;
+                        r_c_out_q  <= 16'd0;
+                        r_oh_out_q <= 16'd0;
 
                         // Initialize counters
                         r_c  <= 16'h0000;
@@ -205,13 +264,54 @@ module avgpool2d_engine #(
                     end
                 end
 
+                AP_SETUP_Y: begin
+                    if (div_start)         div_wait <= 1'b1;
+                    else if (div_done) begin
+                        div_wait <= 1'b0;
+                        r_out_h  <= div_quotient[15:0] + 16'd1;
+                    end
+                end
+
+                AP_SETUP_X: begin
+                    if (div_start)         div_wait <= 1'b1;
+                    else if (div_done) begin
+                        div_wait            <= 1'b0;
+                        r_out_w             <= div_quotient[15:0] + 16'd1;
+                        r_out_channel_stride <= r_out_h * (div_quotient[15:0] + 16'd1);
+                    end
+                end
+
+                AP_DIV: begin
+                    if (div_start) begin
+                        div_wait  <= 1'b1;
+                        r_sum_neg <= w_sum[31];
+                    end else if (div_done)
+                        div_wait  <= 1'b0;
+                end
+
+                AP_ACCUM2: begin
+                    // Sign-extend INT8 to INT32 and accumulate the registered value
+                    r_acc <= r_acc + $signed({{24{r_val_q[7]}}, r_val_q});
+                end
+
+                AP_PIX_INIT: begin
+                    r_oh_sh_q <= r_oh * {8'd0, r_sh};
+                    r_ow_sw_q <= r_ow * {8'd0, r_sw};
+                end
+
+                AP_PIX_INIT2: begin
+                    r_row_q <= (r_oh_sh_q + r_ky) * r_W;
+                    r_col_q <= r_ow_sw_q + r_kx;
+                end
+
                 AP_READ: begin
                     // Issue SRAM read for current kernel element
                     sram_rd_en   <= 1'b1;
+                    // one multiply (c * stride) plus registered row/col offsets
                     sram_rd_addr <= r_src_base[SRAM0_AW-1:0]
-                                  + r_c  * r_channel_stride
-                                  + (r_oh * {8'd0, r_sh} + r_ky) * r_W
-                                  + (r_ow * {8'd0, r_sw} + r_kx);
+                                  + r_c_base_q
+                                  + r_row_q
+                                  + r_col_q;
                 end
 
                 AP_SRAM_WAIT: begin
@@ -220,16 +320,19 @@ module avgpool2d_engine #(
                 end
 
                 AP_ACCUM: begin
-                    // Sign-extend INT8 to INT32 and accumulate
-                    r_acc <= r_acc + $signed({{24{sram_rd_data[7]}}, sram_rd_data});
+                    // SRAM data is registered here and accumulated in AP_ACCUM2
+                    r_val_q <= sram_rd_data;
 
                     // Advance kernel position
                     if (r_kx + 16'd1 >= {8'd0, r_kw}) begin
                         r_kx <= 16'h0000;
                         r_ky <= r_ky + 16'd1;
+                        r_row_q <= (r_oh_sh_q + (r_ky + 16'd1)) * r_W;
+                        r_col_q <= r_ow_sw_q;
                         // If ky+1 >= kh, kernel traversal is done -> AP_WRITE (handled in next-state)
                     end else begin
                         r_kx <= r_kx + 16'd1;
+                        r_col_q <= r_ow_sw_q + (r_kx + 16'd1);
                     end
                 end
 
@@ -237,8 +340,8 @@ module avgpool2d_engine #(
                     // Compute mean with rounding and saturate to INT8
                     sram_wr_en   <= 1'b1;
                     sram_wr_addr <= r_dst_base[SRAM0_AW-1:0]
-                                  + r_c * r_out_channel_stride
-                                  + r_oh * r_out_w
+                                  + r_c_out_q
+                                  + r_oh_out_q
                                   + r_ow;
 
                     // Saturate mean to INT8 range [-128, 127]
@@ -260,9 +363,13 @@ module avgpool2d_engine #(
                         if (r_oh + 16'd1 >= r_out_h) begin
                             r_oh <= 16'h0000;
                             r_c  <= r_c + 16'd1;
+                            r_c_out_q  <= (r_c + 16'd1) * r_out_channel_stride;   // one multiply, registered
+                            r_c_base_q <= (r_c + 16'd1) * r_channel_stride;
+                            r_oh_out_q <= 16'd0;
                             // If c+1 >= C, all done -> AP_DONE (handled in next-state)
                         end else begin
                             r_oh <= r_oh + 16'd1;
+                            r_oh_out_q <= (r_oh + 16'd1) * r_out_w;              // one multiply, registered
                         end
                     end else begin
                         r_ow <= r_ow + 16'd1;

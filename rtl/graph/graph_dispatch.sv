@@ -268,6 +268,7 @@ module graph_dispatch
 
     // Element-wise loop state
     logic [15:0] ew_idx;
+    logic        stall_q;                // registered stall condition for the perf counter
 
     // Element-wise op on two int8 bytes with int8 saturation (see the opcodes)
     function automatic logic [7:0] ew_compute(
@@ -904,6 +905,7 @@ module graph_dispatch
             perf_ew_cycles      <= '0;
             perf_overlap_cycles <= '0;
             perf_stall_cycles   <= '0;
+            stall_q             <= 1'b0;
             // Engine trackers
             dma_in_flight  <= 1'b0; dma_dst_tid  <= '0;
             gemm_in_flight <= 1'b0; gemm_dst_tid <= '0;
@@ -1005,8 +1007,11 @@ module graph_dispatch
             // Overlap cycles: DMA and GEMM both in-flight simultaneously
             if (dma_in_flight && gemm_in_flight)
                 perf_overlap_cycles <= perf_overlap_cycles + 32'd1;
-            // Stall cycles: dispatcher blocked waiting in GD_DECODE for deps/barriers
-            if (state == GD_DECODE && state_next == GD_DECODE)
+            // Stall cycles: dispatcher blocked waiting in GD_DECODE for deps/barriers.
+            // The condition is registered first (state_next fans out to the whole
+            // dispatcher); the count per stall period is unchanged, one cycle later.
+            stall_q <= (state == GD_DECODE && state_next == GD_DECODE);
+            if (stall_q)
                 perf_stall_cycles <= perf_stall_cycles + 32'd1;
 
             case (state)
@@ -1029,6 +1034,7 @@ module graph_dispatch
                         perf_ew_cycles      <= '0;
                         perf_overlap_cycles <= '0;
                         perf_stall_cycles   <= '0;
+                        stall_q             <= 1'b0;
                         // Clear in-flight flags
                         dma_in_flight  <= 1'b0;
                         gemm_in_flight <= 1'b0;

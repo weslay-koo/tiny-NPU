@@ -47,6 +47,7 @@ module gather_engine #(
         GA_IDLE,
         GA_RD_IDX,
         GA_LATCH_IDX,
+        GA_OOB,          // out-of-bounds check on the registered index
         GA_COPY_RD,
         GA_COPY_WR,
         GA_NEXT_IDX,
@@ -69,6 +70,7 @@ module gather_engine #(
     // Working registers
     // =========================================================================
     logic [15:0] idx_cnt;       // current index counter (0..num_indices-1)
+    logic [15:0] r_dst_off_q;   // idx_cnt * row_size (registered, one multiply)
     logic [7:0]  index_val;     // latched index value read from SRAM
     logic        oob;           // index_val >= num_rows (out-of-bounds)
     logic [15:0] byte_cnt;      // current byte within the row being copied
@@ -104,7 +106,12 @@ module gather_engine #(
                 if (r_row_size == 16'd0)
                     state_next = GA_NEXT_IDX;
                 else
-                    state_next = GA_COPY_RD;
+                    state_next = GA_OOB;
+            end
+            GA_OOB: begin
+                // oob is computed from the registered index (the SRAM output
+                // is not in the compare path)
+                state_next = GA_COPY_RD;
             end
 
             GA_COPY_RD: begin
@@ -168,7 +175,7 @@ module gather_engine #(
             GA_COPY_WR: begin
                 sram_wr_en   = 1'b1;
                 sram_wr_addr = r_dst_base[SRAM0_AW-1:0] +
-                               idx_cnt[SRAM0_AW-1:0] * r_row_size[SRAM0_AW-1:0] +
+                               r_dst_off_q +
                                byte_cnt[SRAM0_AW-1:0];
                 sram_wr_data = oob ? 8'd0 : sram_rd_data;
             end
@@ -203,6 +210,7 @@ module gather_engine #(
                         r_row_size    <= cmd_row_size;
                         r_num_rows    <= cmd_num_rows;
                         idx_cnt       <= '0;
+                        r_dst_off_q   <= '0;
                     end
                 end
 
@@ -210,10 +218,13 @@ module gather_engine #(
                     // SRAM read issued combinationally; data available next cycle
                 end
 
+                GA_OOB: begin
+                    oob <= ({8'd0, index_val} >= r_num_rows);
+                end
+
                 GA_LATCH_IDX: begin
                     // Capture the index value from SRAM read data
                     index_val <= sram_rd_data;
-                    oob       <= ({8'd0, sram_rd_data} >= r_num_rows);
                     byte_cnt  <= '0;
                 end
 
@@ -228,6 +239,7 @@ module gather_engine #(
 
                 GA_NEXT_IDX: begin
                     idx_cnt <= idx_cnt + 16'd1;
+                    r_dst_off_q <= (idx_cnt + 16'd1) * r_row_size;   // one multiply, registered
                 end
 
                 default: ;

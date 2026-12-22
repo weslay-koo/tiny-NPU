@@ -74,8 +74,11 @@ module concat_engine #(
     // Working registers
     // =========================================================================
     logic [15:0] row_idx;       // current row (0..num_rows-1)
+    logic [15:0] r_row_src0_q;  // row_idx * src0_row_len (registered, one multiply)
+    logic [15:0] r_row_src1_q;  // row_idx * src1_row_len (registered)
+    logic [15:0] r_row_dst_q;   // row_idx * dst_row_len (registered)
     logic [15:0] byte_idx;      // current byte within the source segment
-    logic        phase_wr;      // 0 = read cycle, 1 = write cycle
+    logic [1:0]  phase;         // 0 = issue read, 1 = read on SRAM, 2 = issue write, 3 = write on SRAM
 
     // =========================================================================
     // State register
@@ -100,7 +103,7 @@ module concat_engine #(
 
             CT_COPY_SRC0: begin
                 // 2-cycle per byte: read then write
-                if (phase_wr && byte_idx >= r_src0_row_len - 16'd1) begin
+                if (phase == 2'd3 && byte_idx >= r_src0_row_len - 16'd1) begin
                     // Finished copying src0 segment for this row
                     if (r_src1_row_len == 16'd0)
                         state_next = CT_NEXT_ROW;
@@ -117,7 +120,7 @@ module concat_engine #(
             end
 
             CT_COPY_SRC1: begin
-                if (phase_wr && byte_idx >= r_src1_row_len - 16'd1) begin
+                if (phase == 2'd3 && byte_idx >= r_src1_row_len - 16'd1) begin
                     state_next = CT_NEXT_ROW;
                 end
                 if (r_src1_row_len == 16'd0)
@@ -142,57 +145,61 @@ module concat_engine #(
     // =========================================================================
     // Output logic (combinational)
     // =========================================================================
+    // Status (combinational); the SRAM port outputs are registered below so
+    // that no engine logic sits directly on the shared SRAM port pins
     always_comb begin
-        sram_rd_en   = 1'b0;
-        sram_rd_addr = '0;
-        sram_wr_en   = 1'b0;
-        sram_wr_addr = '0;
-        sram_wr_data = '0;
-        busy         = (state != CT_IDLE);
-        done         = (state == CT_DONE);
+        busy = (state != CT_IDLE);
+        done = (state == CT_DONE);
+    end
 
-        case (state)
-            CT_COPY_SRC0: begin
-                if (r_src0_row_len != 16'd0) begin
-                    if (!phase_wr) begin
-                        // Read cycle: read from src0_base + row * src0_row_len + byte_idx
-                        sram_rd_en   = 1'b1;
-                        sram_rd_addr = r_src0_base[SRAM0_AW-1:0] +
-                                       row_idx[SRAM0_AW-1:0] * r_src0_row_len[SRAM0_AW-1:0] +
-                                       byte_idx[SRAM0_AW-1:0];
-                    end else begin
-                        // Write cycle: write to dst_base + row * dst_row_len + byte_idx
-                        sram_wr_en   = 1'b1;
-                        sram_wr_addr = r_dst_base[SRAM0_AW-1:0] +
-                                       row_idx[SRAM0_AW-1:0] * r_dst_row_len[SRAM0_AW-1:0] +
-                                       byte_idx[SRAM0_AW-1:0];
-                        sram_wr_data = sram_rd_data;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_rd_en   <= 1'b0;
+            sram_rd_addr <= '0;
+            sram_wr_en   <= 1'b0;
+            sram_wr_addr <= '0;
+            sram_wr_data <= '0;
+        end else begin
+            // one-cycle pulses: issued in phase 0 / 2, on the SRAM in phase 1 / 3
+            sram_rd_en <= 1'b0;
+            sram_wr_en <= 1'b0;
+            case (state)
+                CT_COPY_SRC0: begin
+                    if (r_src0_row_len != 16'd0) begin
+                        if (phase == 2'd0) begin
+                            sram_rd_en   <= 1'b1;
+                            sram_rd_addr <= r_src0_base[SRAM0_AW-1:0] +
+                                           r_row_src0_q +
+                                           byte_idx[SRAM0_AW-1:0];
+                        end else if (phase == 2'd2) begin
+                            sram_wr_en   <= 1'b1;
+                            sram_wr_addr <= r_dst_base[SRAM0_AW-1:0] +
+                                           r_row_dst_q +
+                                           byte_idx[SRAM0_AW-1:0];
+                            sram_wr_data <= sram_rd_data;   // read data valid in phase 2
+                        end
                     end
                 end
-            end
-
-            CT_COPY_SRC1: begin
-                if (r_src1_row_len != 16'd0) begin
-                    if (!phase_wr) begin
-                        // Read cycle: read from src1_base + row * src1_row_len + byte_idx
-                        sram_rd_en   = 1'b1;
-                        sram_rd_addr = r_src1_base[SRAM0_AW-1:0] +
-                                       row_idx[SRAM0_AW-1:0] * r_src1_row_len[SRAM0_AW-1:0] +
-                                       byte_idx[SRAM0_AW-1:0];
-                    end else begin
-                        // Write cycle: write to dst_base + row * dst_row_len + src0_row_len + byte_idx
-                        sram_wr_en   = 1'b1;
-                        sram_wr_addr = r_dst_base[SRAM0_AW-1:0] +
-                                       row_idx[SRAM0_AW-1:0] * r_dst_row_len[SRAM0_AW-1:0] +
-                                       r_src0_row_len[SRAM0_AW-1:0] +
-                                       byte_idx[SRAM0_AW-1:0];
-                        sram_wr_data = sram_rd_data;
+                CT_COPY_SRC1: begin
+                    if (r_src1_row_len != 16'd0) begin
+                        if (phase == 2'd0) begin
+                            sram_rd_en   <= 1'b1;
+                            sram_rd_addr <= r_src1_base[SRAM0_AW-1:0] +
+                                           r_row_src1_q +
+                                           byte_idx[SRAM0_AW-1:0];
+                        end else if (phase == 2'd2) begin
+                            sram_wr_en   <= 1'b1;
+                            sram_wr_addr <= r_dst_base[SRAM0_AW-1:0] +
+                                           r_row_dst_q +
+                                           r_src0_row_len[SRAM0_AW-1:0] +
+                                           byte_idx[SRAM0_AW-1:0];
+                            sram_wr_data <= sram_rd_data;
+                        end
                     end
                 end
-            end
-
-            default: ;
-        endcase
+                default: ;
+            endcase
+        end
     end
 
     // =========================================================================
@@ -209,7 +216,7 @@ module concat_engine #(
             r_dst_row_len  <= '0;
             row_idx        <= '0;
             byte_idx       <= '0;
-            phase_wr       <= 1'b0;
+            phase          <= 2'd0;
         end else begin
             case (state)
                 CT_IDLE: begin
@@ -222,19 +229,21 @@ module concat_engine #(
                         r_num_rows     <= cmd_num_rows;
                         r_dst_row_len  <= cmd_src0_row_len + cmd_src1_row_len;
                         row_idx        <= '0;
+                        r_row_src0_q   <= '0;
+                        r_row_src1_q   <= '0;
+                        r_row_dst_q    <= '0;
                         byte_idx       <= '0;
-                        phase_wr       <= 1'b0;
+                        phase          <= 2'd0;
                     end
                 end
 
                 CT_COPY_SRC0: begin
                     if (r_src0_row_len != 16'd0) begin
-                        if (!phase_wr) begin
-                            // Read cycle done; next cycle is write
-                            phase_wr <= 1'b1;
+                        if (phase != 2'd3) begin
+                            phase <= phase + 2'd1;
                         end else begin
-                            // Write cycle done; advance byte or finish segment
-                            phase_wr <= 1'b0;
+                            // Write landed; advance byte or finish segment
+                            phase <= 2'd0;
                             if (byte_idx >= r_src0_row_len - 16'd1) begin
                                 // Segment complete; reset byte_idx for src1
                                 byte_idx <= '0;
@@ -247,10 +256,10 @@ module concat_engine #(
 
                 CT_COPY_SRC1: begin
                     if (r_src1_row_len != 16'd0) begin
-                        if (!phase_wr) begin
-                            phase_wr <= 1'b1;
+                        if (phase != 2'd3) begin
+                            phase <= phase + 2'd1;
                         end else begin
-                            phase_wr <= 1'b0;
+                            phase <= 2'd0;
                             if (byte_idx >= r_src1_row_len - 16'd1) begin
                                 byte_idx <= '0;
                             end else begin
@@ -262,8 +271,12 @@ module concat_engine #(
 
                 CT_NEXT_ROW: begin
                     row_idx  <= row_idx + 16'd1;
+                    // next row's offsets: one multiply each, registered
+                    r_row_src0_q <= (row_idx + 16'd1) * r_src0_row_len;
+                    r_row_src1_q <= (row_idx + 16'd1) * r_src1_row_len;
+                    r_row_dst_q  <= (row_idx + 16'd1) * r_dst_row_len;
                     byte_idx <= '0;
-                    phase_wr <= 1'b0;
+                    phase    <= 2'd0;
                 end
 
                 default: ;

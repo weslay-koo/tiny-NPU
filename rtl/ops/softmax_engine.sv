@@ -55,30 +55,281 @@ module softmax_engine (
     // ----------------------------------------------------------------
     // FSM States
     // ----------------------------------------------------------------
-    typedef enum logic [4:0] {
+    typedef enum logic [5:0] {
         S_IDLE,
         // Pass 1: find max
-        S_P1_READ,          // Drive SRAM read address (low byte / INT8 byte)
-        S_P1_READ_HI,       // FP16: drive SRAM read address for high byte
-        S_P1_FEED,          // SRAM data valid, feed to reduce_max / FP16 compare
+        S_P1_READ,          // issue the SRAM read (registered outputs)
+        S_P1_READ_W,        // request on the SRAM, data valid next cycle
+        S_P1_READ_HI,       // FP16: issue the high-byte read (low byte valid here)
+        S_P1_READ_HI_W,     // FP16: high-byte request on the SRAM
+        S_P1_FEED,          // SRAM data valid, feed to reduce_max (INT8) / latch the FP16 element
+        S_P1_FEED2,         // FP16: compare the latched element with the running max
         S_P1_WAIT,          // Wait for max_valid (INT8 only)
         // Pass 2: exp + sum
-        S_P2_READ,          // Drive SRAM read address (low byte / INT8 byte)
-        S_P2_READ_HI,       // FP16: drive SRAM read address for high byte
-        S_P2_EXP,           // SRAM data valid, drive exp LUT address
-        S_P2_FEED,          // Exp data valid, feed to sum, write scratch
+        S_P2_READ,          // issue the SRAM read (registered outputs)
+        S_P2_READ_W,        // request on the SRAM, data valid next cycle
+        S_P2_READ_HI,       // FP16: issue the high-byte read (low byte valid here)
+        S_P2_READ_HI_W,     // FP16: high-byte request on the SRAM
+        S_P2_EXP,           // SRAM data valid (INT8: latch the exp index, FP16: latch the input)
+        S_P2_EXP_I8,        // INT8: drive the exp LUT address from the registered index
+        S_P2_EXP_S1,        // FP16: stage 1 of x - max (alignment)
+        S_P2_EXP_IDX,       // FP16: stage 2a of x - max
+        S_P2_EXP_IDX2,      // FP16: stage 2b of x - max, register the difference
+        S_P2_EXP_LUT,       // FP16: drive the exp LUT address from the registered difference
+        S_P2_EXP_ADD,       // FP16: exp value valid, latch it
+        S_P2_EXP_ADD2,      // FP16: stage 1 of the sum from the latched exp value
+        S_P2_FEED,          // Exp data valid, feed to sum, write scratch (FP16: add stage 2a)
+        S_P2_FEED2,         // FP16: add stage 2b (round + saturate)
         S_P2_WAIT,          // Wait for sum_valid (INT8 only)
         // Pass 3: normalize
         S_P3_RECIP,         // Drive recip LUT address
         S_P3_RECIP_WAIT,    // Recip data valid, latch
         S_P3_READ,          // Drive scratch read address (or SRAM low byte for FP16 output read-back)
         S_P3_READ_HI,       // FP16: read high byte of scratch (unused - scratch is 16-bit)
-        S_P3_NORM,          // Scratch data valid, normalize and write
-        S_P3_WRITE_HI,      // FP16: write high byte of output
+        S_P3_NORM,          // Scratch data valid: latch it
+        S_P3_NORM_IN,       // INT8: multiply the latched value; FP16: multiply stage 1
+        S_P3_NORM_S1,       // FP16: multiply stage 2
+        S_P3_NORM_S2,       // FP16: issue the low-byte write (registered outputs)
+        S_P3_NORM_S3,       // FP16: low-byte write on the SRAM, issue the high-byte write
+        S_P3_INT8_WR,       // INT8: issue the byte write (registered outputs)
+        S_P3_INT8_WR2,      // INT8: byte write on the SRAM
+        S_P3_WRITE_HI,      // FP16: high-byte write on the SRAM
         S_DONE
     } state_t;
 
     state_t state, state_nxt;
+
+    // ------------------------------------------------------------------
+    // Two-stage FP16 adder for the softmax sum and max subtraction.
+    // fp16_utils::fp16_add is one combinational block of ~30 logic levels
+    // (3.7 ns), too long for one 300 MHz cycle.  The algorithm below is the
+    // same, split after the alignment step: stage 1 (decode, special cases,
+    // operand swap, alignment with sticky bit) ends in a register, stage 2
+    // (add/subtract, normalise, round, saturate) starts from it.  The result
+    // is bit-identical to fp16_add (checked by simulation).
+    // ------------------------------------------------------------------
+    typedef struct packed {
+        logic        special;     // result is already final
+        logic [15:0] result;      // final result when special
+        logic        do_sub;
+        logic        lg_sign;
+        logic [4:0]  lg_exp;
+        logic [13:0] lg_mant;
+        logic [13:0] sm_mant;     // aligned, sticky folded into bit 0
+    } fp16_add_s1_t;
+
+    function automatic fp16_add_s1_t fp16_add_stage1(input logic [15:0] a, input logic [15:0] b);
+        logic a_sign, b_sign;
+        logic [4:0] a_exp, b_exp;
+        logic [9:0] a_mant, b_mant;
+        logic a_is_nan, b_is_nan, a_is_inf, b_is_inf, a_is_zero, b_is_zero;
+        logic swap;
+        logic [13:0] sm_mant;
+        logic sticky;
+        integer i;
+        a_sign = a[15]; a_exp = a[14:10]; a_mant = a[9:0];
+        b_sign = b[15]; b_exp = b[14:10]; b_mant = b[9:0];
+        a_is_nan  = (a_exp == 5'h1F) && (a_mant != 10'h0);
+        b_is_nan  = (b_exp == 5'h1F) && (b_mant != 10'h0);
+        a_is_inf  = (a_exp == 5'h1F) && (a_mant == 10'h0);
+        b_is_inf  = (b_exp == 5'h1F) && (b_mant == 10'h0);
+        a_is_zero = (a_exp == 5'h00) && (a_mant == 10'h0);
+        b_is_zero = (b_exp == 5'h00) && (b_mant == 10'h0);
+        fp16_add_stage1 = '0;
+        fp16_add_stage1.special = 1'b1;
+        if (a_is_nan || b_is_nan) begin fp16_add_stage1.result = 16'h7FFF; return fp16_add_stage1; end
+        if (a_is_inf && b_is_inf) begin
+            fp16_add_stage1.result = (a_sign != b_sign) ? 16'h7FFF : {a_sign, 5'h1F, 10'h0};
+            return fp16_add_stage1;
+        end
+        if (a_is_inf) begin fp16_add_stage1.result = a; return fp16_add_stage1; end
+        if (b_is_inf) begin fp16_add_stage1.result = b; return fp16_add_stage1; end
+        if (a_is_zero && b_is_zero) begin fp16_add_stage1.result = {a_sign & b_sign, 15'h0}; return fp16_add_stage1; end
+        if (a_is_zero) begin fp16_add_stage1.result = b; return fp16_add_stage1; end
+        if (b_is_zero) begin fp16_add_stage1.result = a; return fp16_add_stage1; end
+        if (a_exp == 5'h00) begin fp16_add_stage1.result = b; return fp16_add_stage1; end
+        if (b_exp == 5'h00) begin fp16_add_stage1.result = a; return fp16_add_stage1; end
+        swap = (a_exp > b_exp || (a_exp == b_exp && a_mant >= b_mant)) ? 1'b0 : 1'b1;
+        if (swap) begin
+            fp16_add_stage1.lg_sign = b_sign; fp16_add_stage1.lg_exp = b_exp; fp16_add_stage1.lg_mant = {1'b1, b_mant, 3'b000};
+            fp16_add_stage1.do_sub  = (b_sign != a_sign);
+            sm_mant = {1'b1, a_mant, 3'b000};
+        end else begin
+            fp16_add_stage1.lg_sign = a_sign; fp16_add_stage1.lg_exp = a_exp; fp16_add_stage1.lg_mant = {1'b1, a_mant, 3'b000};
+            fp16_add_stage1.do_sub  = (a_sign != b_sign);
+            sm_mant = {1'b1, b_mant, 3'b000};
+        end
+        sticky = 1'b0;
+        for (i = 0; i < (fp16_add_stage1.lg_exp - (swap ? a_exp : b_exp)); i = i + 1) begin
+            sticky  = sticky | sm_mant[0];
+            sm_mant = {1'b0, sm_mant[13:1]};
+        end
+        sm_mant[0] = sm_mant[0] | sticky;
+        fp16_add_stage1.sm_mant  = sm_mant;
+        fp16_add_stage1.special  = 1'b0;
+        return fp16_add_stage1;
+    endfunction
+
+    typedef struct packed {
+        logic        special;
+        logic [15:0] result;
+        logic        res_sign;
+        logic signed [6:0] res_exp;
+        logic [13:0] norm_mant;
+    } fp16_add_s2a_t;
+
+    // stage 2a: add/subtract the aligned mantissas and normalise
+    function automatic fp16_add_s2a_t fp16_add_stage2a(input fp16_add_s1_t s1);
+        logic [14:0] sum_mant;
+        logic signed [6:0] res_exp;
+        logic [13:0] norm_mant;
+        logic [9:0] final_mant;
+        logic [3:0] lzc;
+        logic sticky;
+        integer i;
+        fp16_add_stage2a = '0;
+        fp16_add_stage2a.special = 1'b1;
+        fp16_add_stage2a.result  = s1.result;
+        if (s1.special) return fp16_add_stage2a;
+        if (s1.do_sub) sum_mant = {1'b0, s1.lg_mant} - {1'b0, s1.sm_mant};
+        else           sum_mant = {1'b0, s1.lg_mant} + {1'b0, s1.sm_mant};
+        res_exp = {2'b00, s1.lg_exp};
+        if (sum_mant == 15'h0) begin fp16_add_stage2a.result = 16'h0000; return fp16_add_stage2a; end
+        if (sum_mant[14]) begin
+            sticky = sum_mant[0];
+            sum_mant = {1'b0, sum_mant[14:1]};
+            sum_mant[0] = sum_mant[0] | sticky;
+            res_exp = res_exp + 7'sd1;
+        end else begin
+            lzc = 4'd0;
+            if (!sum_mant[13]) begin
+                for (i = 13; i >= 0; i = i - 1) begin
+                    if (!sum_mant[i] && (lzc == (4'd13 - i[3:0])))
+                        lzc = lzc + 4'd1;
+                end
+            end
+            if (lzc > 0) begin
+                if (res_exp - {3'b000, lzc} < 7'sd1) begin
+                    if (res_exp > 7'sd1) begin
+                        sum_mant = sum_mant << (res_exp - 7'sd1);
+                        res_exp  = 7'sd1;
+                    end
+                end else begin
+                    sum_mant = sum_mant << lzc;
+                    res_exp  = res_exp - {3'b000, lzc};
+                end
+            end
+        end
+        norm_mant = sum_mant[13:0];
+        fp16_add_stage2a.special   = 1'b0;
+        fp16_add_stage2a.res_sign  = s1.lg_sign;
+        fp16_add_stage2a.res_exp   = res_exp;
+        fp16_add_stage2a.norm_mant = norm_mant;
+        return fp16_add_stage2a;
+    endfunction
+
+    // stage 2b: round to nearest-even and saturate
+    function automatic logic [15:0] fp16_add_stage2b(input fp16_add_s2a_t s2a);
+        logic signed [6:0] res_exp;
+        logic [13:0] norm_mant;
+        logic [9:0] final_mant;
+        logic [4:0] final_exp;
+        if (s2a.special) return s2a.result;
+        res_exp   = s2a.res_exp;
+        norm_mant = s2a.norm_mant;
+        begin
+            logic guard, round_bit, sticky_bit, round_up;
+            guard      = norm_mant[2];
+            round_bit  = norm_mant[1];
+            sticky_bit = norm_mant[0];
+            round_up   = guard & (round_bit | sticky_bit | norm_mant[3]);
+            final_mant = norm_mant[12:3];
+            if (round_up) begin
+                if (final_mant == 10'h3FF) begin
+                    final_mant = 10'h000;
+                    res_exp = res_exp + 7'sd1;
+                end else begin
+                    final_mant = final_mant + 10'h001;
+                end
+            end
+        end
+        if (res_exp >= 7'sd31) return {s2a.res_sign, 5'h1F, 10'h0};
+        if (res_exp <= 7'sd0)  return {s2a.res_sign, 15'h0};
+        return {s2a.res_sign, res_exp[4:0], final_mant};
+    endfunction
+
+    // Two-stage FP16 multiplier for the softmax normalisation (same split
+    // idea as the adder: stage 1 decodes and forms the 11x11 mantissa product
+    // and the exponent sum; stage 2 normalises and rounds).  Bit-identical
+    // to fp16_utils::fp16_mul (checked by simulation).
+    typedef struct packed {
+        logic        special;
+        logic [15:0] result;
+        logic        res_sign;
+        logic signed [6:0] res_exp;
+        logic [21:0] product;
+    } fp16_mul_s1_t;
+
+    function automatic fp16_mul_s1_t fp16_mul_stage1(input logic [15:0] a, input logic [15:0] b);
+        logic [4:0]  a_exp, b_exp;
+        logic [9:0]  a_mant, b_mant;
+        logic a_is_nan, b_is_nan, a_is_inf, b_is_inf, a_is_zero, b_is_zero;
+        fp16_mul_stage1 = '0;
+        fp16_mul_stage1.special = 1'b1;
+        a_exp = a[14:10]; a_mant = a[9:0];
+        b_exp = b[14:10]; b_mant = b[9:0];
+        fp16_mul_stage1.res_sign = a[15] ^ b[15];
+        a_is_nan  = (a_exp == 5'h1F) && (a_mant != 10'h0);
+        b_is_nan  = (b_exp == 5'h1F) && (b_mant != 10'h0);
+        a_is_inf  = (a_exp == 5'h1F) && (a_mant == 10'h0);
+        b_is_inf  = (b_exp == 5'h1F) && (b_mant == 10'h0);
+        a_is_zero = (a_exp == 5'h00);
+        b_is_zero = (b_exp == 5'h00);
+        if (a_is_nan || b_is_nan)                                       begin fp16_mul_stage1.result = 16'h7FFF; return fp16_mul_stage1; end
+        if ((a_is_inf && b_is_zero) || (b_is_inf && a_is_zero))         begin fp16_mul_stage1.result = 16'h7FFF; return fp16_mul_stage1; end
+        if (a_is_inf || b_is_inf)                                       begin fp16_mul_stage1.result = {fp16_mul_stage1.res_sign, 5'h1F, 10'h0}; return fp16_mul_stage1; end
+        if (a_is_zero || b_is_zero)                                     begin fp16_mul_stage1.result = {fp16_mul_stage1.res_sign, 15'h0}; return fp16_mul_stage1; end
+        fp16_mul_stage1.product = {1'b1, a_mant} * {1'b1, b_mant};
+        fp16_mul_stage1.res_exp = {2'b00, a_exp} + {2'b00, b_exp} - 7'sd15;
+        fp16_mul_stage1.special = 1'b0;
+        return fp16_mul_stage1;
+    endfunction
+
+    function automatic logic [15:0] fp16_mul_stage2(input fp16_mul_s1_t s1);
+        logic signed [6:0] res_exp;
+        logic [9:0]  final_mant;
+        logic [21:0] product;
+        if (s1.special) return s1.result;
+        product = s1.product;
+        res_exp = s1.res_exp;
+        if (product[21]) begin
+            logic guard, round_bit, sticky_bit, round_up;
+            guard      = product[10];
+            round_bit  = product[9];
+            sticky_bit = |product[8:0];
+            round_up   = guard & (round_bit | sticky_bit | product[11]);
+            final_mant = product[20:11];
+            if (round_up) begin
+                if (final_mant == 10'h3FF) begin final_mant = 10'h000; res_exp = res_exp + 7'sd1; end
+                else final_mant = final_mant + 10'h001;
+            end
+            res_exp = res_exp + 7'sd1;
+        end else begin
+            logic guard, round_bit, sticky_bit, round_up;
+            guard      = product[9];
+            round_bit  = product[8];
+            sticky_bit = |product[7:0];
+            round_up   = guard & (round_bit | sticky_bit | product[10]);
+            final_mant = product[19:10];
+            if (round_up) begin
+                if (final_mant == 10'h3FF) begin final_mant = 10'h000; res_exp = res_exp + 7'sd1; end
+                else final_mant = final_mant + 10'h001;
+            end
+        end
+        if (res_exp >= 7'sd31) return {s1.res_sign, 5'h1F, 10'h0};
+        if (res_exp <= 7'sd0)  return {s1.res_sign, 15'h0};
+        return {s1.res_sign, res_exp[4:0], final_mant};
+    endfunction
 
     // ----------------------------------------------------------------
     // Registered command parameters
@@ -191,6 +442,15 @@ module softmax_engine (
     // ----------------------------------------------------------------
     // FSM transition
     // ----------------------------------------------------------------
+    logic [15:0] fp16_assembled;   // FP16 element assembled from two SRAM bytes
+    fp16_add_s1_t r_s1_sub, r_s1_sum;   // stage-1 results of the two FP16 adds
+    fp16_add_s2a_t r_s2a_sum;           // stage-2a result of the sum
+    fp16_add_s2a_t r_s2a_sub;           // stage-2a result of x - max
+    logic [15:0] r_fp16_diff_q;         // x - max (registered)
+    logic [15:0] r_fp16_in_q;           // masked input element (registered)
+    logic [15:0] r_fp16_p1_q;           // pass-1 element (registered before the max compare)
+    logic [15:0] r_exp_fp16_q;          // exp LUT output, latched for the scratch write
+    logic [15:0] r_fp16_norm_out;        // normalised FP16 output (registered, pipelined multiply)
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) state <= S_IDLE;
         else        state <= state_nxt;
@@ -203,47 +463,77 @@ module softmax_engine (
             // ----- Pass 1: Find max -----
             S_P1_READ: begin
                 if (is_fp16)
-                    state_nxt = S_P1_READ_HI;   // need second byte
+                    state_nxt = S_P1_READ_W;    // need second byte
                 else
-                    state_nxt = S_P1_FEED;
+                    state_nxt = S_P1_READ_W;
             end
 
-            S_P1_READ_HI: state_nxt = S_P1_FEED;
+            S_P1_READ_W: begin
+                // request on the SRAM this cycle, data valid next cycle
+                if (is_fp16)
+                    state_nxt = S_P1_READ_HI;   // low byte valid there, issue the high byte
+                else
+                    state_nxt = S_P1_FEED;      // INT8: data valid there
+            end
+
+            S_P1_READ_HI:  state_nxt = S_P1_READ_HI_W;
+            S_P1_READ_HI_W: state_nxt = S_P1_FEED;   // high byte valid there
 
             S_P1_FEED: begin
-                if (r_idx == r_length - 16'd1) begin
-                    if (is_fp16)
-                        state_nxt = S_P2_READ;   // FP16: max tracked inline, skip S_P1_WAIT
-                    else
-                        state_nxt = S_P1_WAIT;
-                end else begin
+                if (is_fp16)
+                    state_nxt = S_P1_FEED2;     // FP16: compare the registered element next
+                else if (r_idx == r_length - 16'd1)
+                    state_nxt = S_P1_WAIT;
+                else
                     state_nxt = S_P1_READ;
-                end
+            end
+
+            S_P1_FEED2: begin
+                if (r_idx == r_length - 16'd1)
+                    state_nxt = S_P2_READ;      // FP16: max tracked inline, skip S_P1_WAIT
+                else
+                    state_nxt = S_P1_READ;
             end
 
             S_P1_WAIT: if (rmax_valid) state_nxt = S_P2_READ;
 
             // ----- Pass 2: exp + sum -----
-            S_P2_READ: begin
+            S_P2_READ: state_nxt = S_P2_READ_W;
+
+            S_P2_READ_W: begin
+                // request on the SRAM this cycle, data valid next cycle
                 if (is_fp16)
                     state_nxt = S_P2_READ_HI;
                 else
                     state_nxt = S_P2_EXP;
             end
 
-            S_P2_READ_HI: state_nxt = S_P2_EXP;
+            S_P2_READ_HI:  state_nxt = S_P2_READ_HI_W;
+            S_P2_READ_HI_W: state_nxt = S_P2_EXP;   // high byte valid there
 
-            S_P2_EXP:  state_nxt = S_P2_FEED;
+            S_P2_EXP:  state_nxt = is_fp16 ? S_P2_EXP_S1 : S_P2_EXP_I8;
+            S_P2_EXP_I8: state_nxt = S_P2_FEED;
+            S_P2_EXP_S1: state_nxt = S_P2_EXP_IDX;
+            S_P2_EXP_IDX: state_nxt = S_P2_EXP_IDX2;
+            S_P2_EXP_IDX2: state_nxt = S_P2_EXP_LUT;
+            S_P2_EXP_LUT: state_nxt = S_P2_EXP_ADD;
+            S_P2_EXP_ADD: state_nxt = S_P2_EXP_ADD2;
+            S_P2_EXP_ADD2: state_nxt = S_P2_FEED;
 
             S_P2_FEED: begin
-                if (r_idx == r_length - 16'd1) begin
-                    if (is_fp16)
-                        state_nxt = S_P3_RECIP;  // FP16: sum tracked inline, skip S_P2_WAIT
-                    else
-                        state_nxt = S_P2_WAIT;
-                end else begin
+                if (is_fp16)
+                    state_nxt = S_P2_FEED2;     // FP16: finish the add next cycle
+                else if (r_idx == r_length - 16'd1)
+                    state_nxt = S_P2_WAIT;
+                else
                     state_nxt = S_P2_READ;
-                end
+            end
+
+            S_P2_FEED2: begin
+                if (r_idx == r_length - 16'd1)
+                    state_nxt = S_P3_RECIP;     // FP16: sum tracked inline, skip S_P2_WAIT
+                else
+                    state_nxt = S_P2_READ;
             end
 
             S_P2_WAIT: if (rsum_valid) state_nxt = S_P3_RECIP;
@@ -259,17 +549,26 @@ module softmax_engine (
 
             S_P3_READ_HI: state_nxt = S_P3_NORM; // reserved, not used currently
 
-            S_P3_NORM: begin
+            S_P3_NORM: state_nxt = S_P3_NORM_IN;     // scratch data latched first
+
+            S_P3_NORM_IN: begin
                 if (is_fp16)
-                    state_nxt = S_P3_WRITE_HI;  // write low byte now, high byte next
-                else begin
-                    if (r_idx == r_length - 16'd1)
-                        state_nxt = S_DONE;
-                    else
-                        state_nxt = S_P3_READ;
-                end
+                    state_nxt = S_P3_NORM_S1;    // multiply stage 2 next
+                else
+                    state_nxt = S_P3_INT8_WR;    // product registered, written next
             end
 
+            S_P3_INT8_WR:  state_nxt = S_P3_INT8_WR2;
+            S_P3_INT8_WR2: begin
+                if (r_idx == r_length - 16'd1)
+                    state_nxt = S_DONE;
+                else
+                    state_nxt = S_P3_READ;
+            end
+
+            S_P3_NORM_S1: state_nxt = S_P3_NORM_S2;
+            S_P3_NORM_S2: state_nxt = S_P3_NORM_S3;
+            S_P3_NORM_S3: state_nxt = S_P3_WRITE_HI;
             S_P3_WRITE_HI: begin
                 if (r_idx == r_length - 16'd1)
                     state_nxt = S_DONE;
@@ -319,18 +618,22 @@ module softmax_engine (
         // Pass 1 done -> reset for pass 2
         else if (!is_fp16 && state == S_P1_WAIT && rmax_valid)
             r_idx <= '0;
-        else if (is_fp16 && state == S_P1_FEED && r_idx == r_length - 16'd1)
+        else if (is_fp16 && state == S_P1_FEED2 && r_idx == r_length - 16'd1)
             r_idx <= '0;  // FP16: reset for pass 2 at end of pass 1
+        else if (is_fp16 && state == S_P1_FEED2 && state_nxt == S_P1_READ)
+            r_idx <= r_idx + 16'd1;
         // Pass 2 -> next element
         else if (state == S_P2_FEED && state_nxt == S_P2_READ)
             r_idx <= r_idx + 16'd1;
         // Pass 2 done -> reset for pass 3
         else if (!is_fp16 && state == S_P2_WAIT && rsum_valid)
             r_idx <= '0;
-        else if (is_fp16 && state == S_P2_FEED && r_idx == r_length - 16'd1)
+        else if (is_fp16 && state == S_P2_FEED2 && r_idx == r_length - 16'd1)
             r_idx <= '0;  // FP16: reset for pass 3 at end of pass 2
+        else if (is_fp16 && state == S_P2_FEED2 && state_nxt == S_P2_READ)
+            r_idx <= r_idx + 16'd1;
         // Pass 3 -> next element (INT8: after S_P3_NORM, FP16: after S_P3_WRITE_HI)
-        else if (!is_fp16 && state == S_P3_NORM && state_nxt == S_P3_READ)
+        else if (!is_fp16 && state == S_P3_INT8_WR2 && state_nxt == S_P3_READ)
             r_idx <= r_idx + 16'd1;
         else if (is_fp16 && state == S_P3_WRITE_HI && state_nxt == S_P3_READ)
             r_idx <= r_idx + 16'd1;
@@ -355,14 +658,14 @@ module softmax_engine (
             r_max_val_fp16 <= 16'hFC00;
         else if (state == S_IDLE && cmd_valid)
             r_max_val_fp16 <= 16'hFC00;  // reset to -inf at start
-        else if (is_fp16 && state == S_P1_FEED) begin
-            // Compare current element with running max
-            // Use fp16_assembled (combinational) since fp16_rd_val hasn't
-            // been registered yet at this point in the cycle
+        else if (is_fp16 && state == S_P1_FEED)
+            r_fp16_p1_q <= fp16_assembled;      // SRAM bytes registered first
+        else if (is_fp16 && state == S_P1_FEED2) begin
+            // Compare the registered element with the running max
             if (r_causal_mask_en && r_idx > r_causal_limit) begin
                 // Masked position: treat as -inf, don't update max
-            end else if (fp16_cmp_gt(fp16_assembled, r_max_val_fp16)) begin
-                r_max_val_fp16 <= fp16_assembled;
+            end else if (fp16_cmp_gt(r_fp16_p1_q, r_max_val_fp16)) begin
+                r_max_val_fp16 <= r_fp16_p1_q;
             end
         end
     end
@@ -373,13 +676,16 @@ module softmax_engine (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)
             r_sum_val_fp16 <= 16'h0000;
-        else if (state == S_P1_FEED && is_fp16 && r_idx == r_length - 16'd1)
+        else if (state == S_P1_FEED2 && is_fp16 && r_idx == r_length - 16'd1)
             r_sum_val_fp16 <= 16'h0000;  // reset sum at end of pass 1
         else if (!is_fp16 && state == S_P1_WAIT && rmax_valid)
             r_sum_val_fp16 <= 16'h0000;  // also reset on INT8 path transition (benign)
         else if (is_fp16 && state == S_P2_FEED)
-            r_sum_val_fp16 <= fp16_add(r_sum_val_fp16, exp_fp16_data);
+            r_s2a_sum <= fp16_add_stage2a(r_s1_sum);      // stage 2a of the pipelined add
+        else if (is_fp16 && state == S_P2_FEED2)
+            r_sum_val_fp16 <= fp16_add_stage2b(r_s2a_sum); // stage 2b: round + saturate
     end
+
 
     // ----------------------------------------------------------------
     // FP16 reciprocal latch (pass 3)
@@ -501,7 +807,6 @@ module softmax_engine (
     // i.e. when state == S_P1_FEED or S_P2_EXP respectively.
     // This combinational signal is used immediately for exp LUT addressing (pass 2)
     // and max comparison (pass 1).
-    logic [15:0] fp16_assembled;
     always_comb begin
         fp16_assembled = {sram_rd_data, lo_byte};
     end
@@ -536,42 +841,41 @@ module softmax_engine (
     // ----------------------------------------------------------------
     // In FP16 mode, each element occupies 2 bytes at addr = base + idx*2
     // and base + idx*2 + 1. Read low byte first, then high byte.
-    always_comb begin
-        sram_rd_en   = 1'b0;
-        sram_rd_addr = 16'd0;
-
-        case (state)
-            S_P1_READ: begin
-                sram_rd_en = 1'b1;
-                if (is_fp16)
-                    sram_rd_addr = r_src_base + {r_idx[14:0], 1'b0};       // idx*2 (low byte)
-                else
-                    sram_rd_addr = r_src_base + r_idx;
-            end
-
-            S_P1_READ_HI: begin
-                sram_rd_en   = 1'b1;
-                sram_rd_addr = r_src_base + {r_idx[14:0], 1'b0} + 16'd1;  // idx*2+1 (high byte)
-            end
-
-            S_P2_READ: begin
-                sram_rd_en = 1'b1;
-                if (is_fp16)
-                    sram_rd_addr = r_src_base + {r_idx[14:0], 1'b0};
-                else
-                    sram_rd_addr = r_src_base + r_idx;
-            end
-
-            S_P2_READ_HI: begin
-                sram_rd_en   = 1'b1;
-                sram_rd_addr = r_src_base + {r_idx[14:0], 1'b0} + 16'd1;
-            end
-
-            default: begin
-                sram_rd_en   = 1'b0;
-                sram_rd_addr = 16'd0;
-            end
-        endcase
+    // The SRAM read port outputs are registered (issued in the READ state,
+    // on the SRAM in the following wait state), so no engine state logic
+    // sits on the shared SRAM port pins.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_rd_en   <= 1'b0;
+            sram_rd_addr <= 16'd0;
+        end else begin
+            sram_rd_en <= 1'b0;
+            case (state)
+                S_P1_READ: begin
+                    sram_rd_en <= 1'b1;
+                    if (is_fp16)
+                        sram_rd_addr <= r_src_base + {r_idx[14:0], 1'b0};       // idx*2 (low byte)
+                    else
+                        sram_rd_addr <= r_src_base + r_idx;
+                end
+                S_P1_READ_HI: begin
+                    sram_rd_en   <= 1'b1;
+                    sram_rd_addr <= r_src_base + {r_idx[14:0], 1'b0} + 16'd1;  // idx*2+1 (high byte)
+                end
+                S_P2_READ: begin
+                    sram_rd_en <= 1'b1;
+                    if (is_fp16)
+                        sram_rd_addr <= r_src_base + {r_idx[14:0], 1'b0};
+                    else
+                        sram_rd_addr <= r_src_base + r_idx;
+                end
+                S_P2_READ_HI: begin
+                    sram_rd_en   <= 1'b1;
+                    sram_rd_addr <= r_src_base + {r_idx[14:0], 1'b0} + 16'd1;
+                end
+                default: ;
+            endcase
+        end
     end
 
     // ----------------------------------------------------------------
@@ -625,9 +929,36 @@ module softmax_engine (
     end
 
     // Drive INT8 exp LUT address during pass 2
-    assign exp_addr = (!is_fp16 && state == S_P2_EXP) ? exp_input : 8'd0;
+    logic [7:0] r_exp_in_q;   // INT8 exp index, registered (SRAM output not in the LUT address path)
+    assign exp_addr = (!is_fp16 && state == S_P2_EXP_I8) ? r_exp_in_q : 8'd0;
 
     // FP16 exp LUT: compute diff = x - max, use upper 8 bits as index
+    // FP16 pass 2 pipeline registers (stage 1 results, see fp16_add_stage1)
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            r_exp_in_q   <= '0;
+            r_s1_sub     <= '0;
+            r_s1_sum     <= '0;
+            r_fp16_diff_q <= 16'h0000;
+            r_exp_fp16_q <= 16'h0000;
+        end else begin
+            if (is_fp16 && state == S_P2_EXP)
+                r_fp16_in_q <= fp16_masked_input;                 // register the SRAM bytes first
+            if (!is_fp16 && state == S_P2_EXP)
+                r_exp_in_q <= exp_input;                         // register the INT8 exp index first
+            if (is_fp16 && state == S_P2_EXP_S1)
+                r_s1_sub <= fp16_add_stage1(r_fp16_in_q, r_max_val_fp16 ^ 16'h8000);   // x - max
+            if (is_fp16 && state == S_P2_EXP_IDX)
+                r_s2a_sub <= fp16_add_stage2a(r_s1_sub);
+            if (is_fp16 && state == S_P2_EXP_IDX2)
+                r_fp16_diff_q <= fp16_add_stage2b(r_s2a_sub);
+            if (is_fp16 && state == S_P2_EXP_ADD)
+                r_exp_fp16_q <= exp_fp16_data;                 // LUT output registered first
+            if (is_fp16 && state == S_P2_EXP_ADD2)
+                r_s1_sum     <= fp16_add_stage1(r_sum_val_fp16, r_exp_fp16_q);
+        end
+    end
+
     // fp16_diff is computed combinationally for use in S_P2_EXP
     always_comb begin
         if (is_fp16)
@@ -636,8 +967,8 @@ module softmax_engine (
             fp16_diff = 16'h0000;
     end
 
-    // Drive FP16 exp LUT address: upper 8 bits of the difference value
-    assign exp_fp16_addr = (is_fp16 && state == S_P2_EXP) ? fp16_diff[15:8] : 8'd0;
+    // Drive FP16 exp LUT address: upper 8 bits of the registered difference
+    assign exp_fp16_addr = (is_fp16 && state == S_P2_EXP_LUT) ? r_fp16_diff_q[15:8] : 8'd0;
 
     // reduce_sum control (INT8 only)
     assign rsum_start     = (!is_fp16 && state == S_P1_WAIT && rmax_valid);
@@ -652,7 +983,7 @@ module softmax_engine (
         scratch_wr_en   = (state == S_P2_FEED);
         scratch_wr_addr = r_idx;
         if (is_fp16)
-            scratch_wr_data = exp_fp16_data;
+            scratch_wr_data = r_exp_fp16_q;   // latched exp value (pipelined pass 2)
         else
             scratch_wr_data = exp_data;
     end
@@ -683,6 +1014,10 @@ module softmax_engine (
     logic [14:0] norm_trunc;
     logic signed [7:0] norm_result;
 
+    // INT8 normalisation product is registered first (DSP output), the
+    // shift and clamp happen in the following cycle (S_P3_INT8_WR)
+    logic [31:0] r_norm_product_q;
+    logic [7:0]  norm_result_q;
     always_comb begin
         norm_product = 32'(scratch_rd_data) * 32'(r_recip_val);
         norm_trunc = norm_product[31:17];  // >>17 for Q8.24 -> Q0.7
@@ -693,12 +1028,28 @@ module softmax_engine (
             norm_result = norm_trunc[7:0];
     end
 
+    always_comb begin
+        automatic logic [14:0] trunc_q = r_norm_product_q[31:17];
+        if (trunc_q > 15'd127)
+            norm_result_q = 8'sd127;
+        else
+            norm_result_q = trunc_q[7:0];
+    end
+    logic [15:0] r_scr_q;   // scratch value, registered before the multiply
+    always_ff @(posedge clk) begin
+        if (state == S_P3_NORM)
+            r_scr_q <= scratch_rd_data;
+        if (!is_fp16 && state == S_P3_NORM_IN)
+            r_norm_product_q <= 32'(r_scr_q) * 32'(r_recip_val);
+    end
+
     // ----------------------------------------------------------------
     // FP16 normalize: out = scratch_val * recip_fp16
     // Both are FP16, result is FP16
     // ----------------------------------------------------------------
+    fp16_mul_s1_t r_mul_s1;      // stage 1 of the normalisation multiply
     always_comb begin
-        fp16_norm_result = fp16_mul(scratch_rd_data, r_recip_val_fp16);
+        fp16_norm_result = r_fp16_norm_out;   // registered result (pipelined multiply)
     end
 
     // ----------------------------------------------------------------
@@ -706,10 +1057,11 @@ module softmax_engine (
     // scratch_rd_data is only valid during S_P3_NORM (1 cycle after
     // S_P3_READ), so we must register the result for the high byte write.
     // ----------------------------------------------------------------
-    logic [15:0] r_fp16_norm_out;
     always_ff @(posedge clk) begin
-        if (is_fp16 && state == S_P3_NORM)
-            r_fp16_norm_out <= fp16_norm_result;
+        if (is_fp16 && state == S_P3_NORM_IN)
+            r_mul_s1 <= fp16_mul_stage1(r_scr_q, r_recip_val_fp16);
+        if (is_fp16 && state == S_P3_NORM_S1)
+            r_fp16_norm_out <= fp16_mul_stage2(r_mul_s1);
     end
 
     // ----------------------------------------------------------------
@@ -719,26 +1071,30 @@ module softmax_engine (
     //       (high byte uses registered r_fp16_norm_out since scratch_rd_data
     //        is no longer valid in S_P3_WRITE_HI)
     // ----------------------------------------------------------------
-    always_comb begin
-        sram_wr_en   = 1'b0;
-        sram_wr_addr = 16'd0;
-        sram_wr_data = 8'd0;
-
-        if (!is_fp16 && state == S_P3_NORM) begin
-            // INT8: write single byte
-            sram_wr_en   = 1'b1;
-            sram_wr_addr = r_dst_base + r_idx;
-            sram_wr_data = norm_result;
-        end else if (is_fp16 && state == S_P3_NORM) begin
-            // FP16: write low byte (fp16_norm_result valid combinationally)
-            sram_wr_en   = 1'b1;
-            sram_wr_addr = r_dst_base + {r_idx[14:0], 1'b0};       // idx*2
-            sram_wr_data = fp16_norm_result[7:0];
-        end else if (is_fp16 && state == S_P3_WRITE_HI) begin
-            // FP16: write high byte (use registered value)
-            sram_wr_en   = 1'b1;
-            sram_wr_addr = r_dst_base + {r_idx[14:0], 1'b0} + 16'd1; // idx*2+1
-            sram_wr_data = r_fp16_norm_out[15:8];
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_wr_en   <= 1'b0;
+            sram_wr_addr <= 16'd0;
+            sram_wr_data <= 8'd0;
+        end else begin
+            // one-cycle pulses: issued in the issue state, on the SRAM in the next
+            sram_wr_en <= 1'b0;
+            if (!is_fp16 && state == S_P3_INT8_WR) begin
+                // INT8: write the registered, clamped product
+                sram_wr_en   <= 1'b1;
+                sram_wr_addr <= r_dst_base + r_idx;
+                sram_wr_data <= norm_result_q;
+            end else if (is_fp16 && state == S_P3_NORM_S2) begin
+                // FP16: low byte from the registered normalised value
+                sram_wr_en   <= 1'b1;
+                sram_wr_addr <= r_dst_base + {r_idx[14:0], 1'b0};       // idx*2
+                sram_wr_data <= r_fp16_norm_out[7:0];
+            end else if (is_fp16 && state == S_P3_NORM_S3) begin
+                // FP16: high byte
+                sram_wr_en   <= 1'b1;
+                sram_wr_addr <= r_dst_base + {r_idx[14:0], 1'b0} + 16'd1; // idx*2+1
+                sram_wr_data <= r_fp16_norm_out[15:8];
+            end
         end
     end
 

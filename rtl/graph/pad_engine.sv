@@ -76,6 +76,12 @@ module pad_engine #(
     logic [15:0]           r_c;    // channel counter
     logic [15:0]           r_oy;   // output height counter
     logic [15:0]           r_ox;   // output width counter
+    logic [15:0]           r_c_base_q;   // c * channel_stride (registered)
+    logic [15:0]           r_row_q;      // (oy - pad_top) * W (registered)
+    logic [15:0]           r_row_arg_q;  // (next oy - pad_top), registered before the multiply
+    logic                  r_row_mult;   // multiply r_row_arg_q * W in the next PD_CHECK
+    logic [15:0]           r_c_out_q;    // c * out_channel_stride (registered)
+    logic [15:0]           r_oy_out_q;   // oy * out_w (registered)
 
     // Pad-region flag
     logic                  r_is_pad;
@@ -127,6 +133,8 @@ module pad_engine #(
     // =========================================================================
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            r_row_mult  <= 1'b0;
+            r_row_arg_q <= 16'd0;
             r_state              <= PD_IDLE;
             r_src_base           <= 16'h0000;
             r_dst_base           <= 16'h0000;
@@ -185,10 +193,22 @@ module pad_engine #(
 
                         // Clear pad flag
                         r_is_pad <= 1'b0;
+                        r_c_base_q <= 16'd0;
+                        r_c_out_q  <= 16'd0;
+                        r_oy_out_q <= 16'd0;
+                        // row 0 of the output: the product is formed in the first PD_CHECK
+                        r_row_arg_q <= 16'd1 - {8'd0, cmd_pad_top};
+                        r_row_mult  <= 1'b1;
                     end
                 end
 
                 PD_CHECK: begin
+                    // Form the row offset for the pixel about to be read (one
+                    // multiply on registered operands); valid in PD_READ
+                    if (r_row_mult) begin
+                        r_row_q    <= r_row_arg_q * r_W;
+                        r_row_mult <= 1'b0;
+                    end
                     // Set pad flag based on whether current pixel is in the padded region
                     if (r_oy < {8'd0, r_pad_top} ||
                         r_oy >= r_H + {8'd0, r_pad_top} ||
@@ -204,8 +224,8 @@ module pad_engine #(
                     // Issue SRAM read for source pixel
                     sram_rd_en   <= 1'b1;
                     sram_rd_addr <= r_src_base[SRAM0_AW-1:0]
-                                  + r_c * r_channel_stride
-                                  + (r_oy - {8'd0, r_pad_top}) * r_W
+                                  + r_c_base_q
+                                  + r_row_q
                                   + (r_ox - {8'd0, r_pad_left});
                 end
 
@@ -218,8 +238,8 @@ module pad_engine #(
                     // Write data: 0 for padded region, sram_rd_data for copied region
                     sram_wr_en   <= 1'b1;
                     sram_wr_addr <= r_dst_base[SRAM0_AW-1:0]
-                                  + r_c * r_out_channel_stride
-                                  + r_oy * r_out_w
+                                  + r_c_out_q
+                                  + r_oy_out_q
                                   + r_ox;
 
                     if (r_is_pad)
@@ -227,15 +247,25 @@ module pad_engine #(
                     else
                         sram_wr_data <= sram_rd_data;
 
-                    // Advance output position: ox -> oy -> c
+                    // Advance output position: ox -> oy -> c.  The read address
+                    // uses registered products (one multiply each) so that no
+                    // two multipliers sit in the address path.
                     if (r_ox + 16'd1 >= r_out_w) begin
                         r_ox <= 16'h0000;
                         if (r_oy + 16'd1 >= r_out_h) begin
                             r_oy <= 16'h0000;
                             r_c  <= r_c + 16'd1;
+                            r_c_base_q <= (r_c + 16'd1) * r_channel_stride;
+                            r_row_arg_q <= 16'd0 + 16'd1 - {8'd0, r_pad_top};
+                            r_row_mult  <= 1'b1;
+                            r_c_out_q  <= (r_c + 16'd1) * r_out_channel_stride;
+                            r_oy_out_q <= 16'd0;
                             // If c+1 >= C, all done -> PD_DONE (handled in next-state)
                         end else begin
                             r_oy <= r_oy + 16'd1;
+                            r_row_arg_q <= r_oy + 16'd1 - {8'd0, r_pad_top};
+                            r_row_mult  <= 1'b1;
+                            r_oy_out_q <= (r_oy + 16'd1) * r_out_w;
                         end
                     end else begin
                         r_ox <= r_ox + 16'd1;

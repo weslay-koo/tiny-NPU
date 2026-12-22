@@ -45,10 +45,21 @@ module resize_nearest_engine #(
         RZ_READ      = 3'd1,
         RZ_SRAM_WAIT = 3'd2,
         RZ_WRITE     = 3'd3,
-        RZ_DONE      = 3'd4
+        RZ_DONE      = 3'd4,
+        RZ_DIV_Y     = 3'd5,   // src_y = (oy * in_H) / out_H, multi-cycle divider
+        RZ_DIV_X     = 3'd6,   // src_x = (ox * in_W) / out_W
+        RZ_ROW_INIT  = 3'd7    // row offset src_y * in_W (one multiply, registered)
     } rz_state_t;
 
+    // Source index divisions: a fabric 16-bit '/' was a long path at 300 MHz
+    logic        div_start, div_busy, div_done, div_wait;
+    logic [31:0] div_quotient;
+    logic [15:0] r_src_y, r_src_x;
+    logic [15:0] r_c_out_q, r_oy_out_q;    // c * out_channel_stride and oy * out_W (registered)
+    logic [15:0] r_c_in_q, r_row_in_q;      // c * in_channel_stride and src_y * in_W (registered)
+
     rz_state_t r_state, w_state;
+    assign div_start = (r_state == RZ_DIV_Y || r_state == RZ_DIV_X) && !div_busy && !div_wait;
 
     // =========================================================================
     // Internal registers - latched command parameters
@@ -75,13 +86,22 @@ module resize_nearest_engine #(
     // =========================================================================
     logic [31:0]           w_mul_y;   // oy * in_H (32-bit to avoid overflow)
     logic [31:0]           w_mul_x;   // ox * in_W (32-bit to avoid overflow)
-    logic [15:0]           w_src_y;   // mapped source y
-    logic [15:0]           w_src_x;   // mapped source x
 
     assign w_mul_y = {16'd0, r_oy} * {16'd0, r_in_H};
     assign w_mul_x = {16'd0, r_ox} * {16'd0, r_in_W};
-    assign w_src_y = w_mul_y[15:0] / r_out_H;  // (oy * in_H) / out_H -- verilator integer division
-    assign w_src_x = w_mul_x[15:0] / r_out_W;  // (ox * in_W) / out_W -- verilator integer division
+    logic [15:0] div_divisor;
+    assign div_divisor = (r_state == RZ_DIV_X) ? r_out_W : r_out_H;
+
+    div_seq #(.DW(32), .WW(16)) u_div (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .start    (div_start),
+        .dividend ((r_state == RZ_DIV_X) ? w_mul_x : w_mul_y),
+        .divisor  (div_divisor),
+        .busy     (div_busy),
+        .done     (div_done),
+        .quotient (div_quotient)
+    );
 
     // =========================================================================
     // FSM next-state logic
@@ -91,8 +111,15 @@ module resize_nearest_engine #(
         case (r_state)
             RZ_IDLE: begin
                 if (cmd_valid)
-                    w_state = RZ_READ;
+                    w_state = RZ_DIV_Y;
             end
+            RZ_DIV_Y: begin
+                if (div_done) w_state = RZ_DIV_X;
+            end
+            RZ_DIV_X: begin
+                if (div_done) w_state = RZ_ROW_INIT;
+            end
+            RZ_ROW_INIT: w_state = RZ_READ;
             RZ_READ: begin
                 // SRAM read issued this cycle; need 1 wait cycle for registered output
                 w_state = RZ_SRAM_WAIT;
@@ -106,7 +133,7 @@ module resize_nearest_engine #(
                 if (r_ox + 16'd1 >= r_out_W && r_oy + 16'd1 >= r_out_H && r_c + 16'd1 >= r_C)
                     w_state = RZ_DONE;
                 else
-                    w_state = RZ_READ;
+                    w_state = RZ_DIV_Y;   // next pixel: map its source coordinates
             end
             RZ_DONE: begin
                 w_state = RZ_IDLE;
@@ -120,6 +147,13 @@ module resize_nearest_engine #(
     // =========================================================================
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            r_src_y  <= 16'd0;
+            r_src_x  <= 16'd0;
+            r_c_out_q <= 16'd0;
+            r_c_in_q  <= 16'd0;
+            r_row_in_q <= 16'd0;
+            r_oy_out_q <= 16'd0;
+            div_wait <= 1'b0;
             r_state              <= RZ_IDLE;
             r_src_base           <= 16'h0000;
             r_dst_base           <= 16'h0000;
@@ -160,6 +194,11 @@ module resize_nearest_engine #(
                         // Precompute strides
                         r_in_channel_stride  <= cmd_in_H * cmd_in_W;
                         r_out_channel_stride <= cmd_out_H * cmd_out_W;
+                        // per-command start: channel offsets start from zero
+                        r_c_out_q  <= 16'd0;
+                        r_c_in_q   <= 16'd0;
+                        r_oy_out_q <= 16'd0;
+                        r_row_in_q <= 16'd0;
 
                         // Initialize counters
                         r_c  <= 16'h0000;
@@ -168,13 +207,33 @@ module resize_nearest_engine #(
                     end
                 end
 
+                RZ_DIV_Y: begin
+                    if (div_start)       div_wait <= 1'b1;
+                    else if (div_done) begin
+                        div_wait <= 1'b0;
+                        r_src_y  <= div_quotient[15:0];
+                    end
+                end
+
+                RZ_ROW_INIT: begin
+                    r_row_in_q <= r_src_y * r_in_W;   // one multiply, registered
+                end
+
+                RZ_DIV_X: begin
+                    if (div_start)       div_wait <= 1'b1;
+                    else if (div_done) begin
+                        div_wait <= 1'b0;
+                        r_src_x  <= div_quotient[15:0];
+                    end
+                end
+
                 RZ_READ: begin
                     // Issue SRAM read for nearest source pixel
                     sram_rd_en   <= 1'b1;
                     sram_rd_addr <= r_src_base[SRAM0_AW-1:0]
-                                  + r_c * r_in_channel_stride
-                                  + w_src_y * r_in_W
-                                  + w_src_x;
+                                  + r_c_in_q
+                                  + r_row_in_q
+                                  + r_src_x;
                 end
 
                 RZ_SRAM_WAIT: begin
@@ -186,8 +245,8 @@ module resize_nearest_engine #(
                     // Write the read pixel value to the output location
                     sram_wr_en   <= 1'b1;
                     sram_wr_addr <= r_dst_base[SRAM0_AW-1:0]
-                                  + r_c * r_out_channel_stride
-                                  + r_oy * r_out_W
+                                  + r_c_out_q
+                                  + r_oy_out_q
                                   + r_ox;
                     sram_wr_data <= sram_rd_data;
 
@@ -197,9 +256,13 @@ module resize_nearest_engine #(
                         if (r_oy + 16'd1 >= r_out_H) begin
                             r_oy <= 16'h0000;
                             r_c  <= r_c + 16'd1;
+                            r_c_out_q  <= (r_c + 16'd1) * r_out_channel_stride;   // one multiply, registered
+                            r_c_in_q   <= (r_c + 16'd1) * r_in_channel_stride;
+                            r_oy_out_q <= 16'd0;
                             // If c+1 >= C, all done -> RZ_DONE (handled in next-state)
                         end else begin
                             r_oy <= r_oy + 16'd1;
+                            r_oy_out_q <= (r_oy + 16'd1) * r_out_W;              // one multiply, registered
                         end
                     end else begin
                         r_ox <= r_ox + 16'd1;

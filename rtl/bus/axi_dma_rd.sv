@@ -90,6 +90,11 @@ module axi_dma_rd
     logic [AXI_ADDR_W-1:0] cur_addr;        // current burst start address
     logic [23:0]           bytes_remaining;  // total bytes left to transfer
     logic [7:0]            burst_len;        // beats in current burst - 1
+    // registered AR channel outputs
+    logic                  arvalid_q;
+    logic [7:0]            arlen_q;
+    logic [AXI_ADDR_W-1:0] araddr_q;
+    logic [3:0]            arid_q;
     logic [7:0]            beat_cnt;         // beats received so far in burst
     logic [23:0]           total_beats;      // total beats across all bursts
     logic [23:0]           beats_done;       // beats completed so far (global)
@@ -147,7 +152,7 @@ module axi_dma_rd
                     state_nxt = S_SEND_AR;
 
             S_SEND_AR:
-                if (m_axi_arvalid && m_axi_arready)
+                if (arvalid_q && m_axi_arready)
                     state_nxt = S_RECV_DATA;
 
             S_RECV_DATA:
@@ -181,6 +186,10 @@ module axi_dma_rd
             cur_addr        <= '0;
             bytes_remaining <= 24'd0;
             burst_len       <= 8'd0;
+            arvalid_q       <= 1'b0;
+            arlen_q         <= 8'd0;
+            araddr_q        <= '0;
+            arid_q          <= 4'd0;
             beat_cnt        <= 8'd0;
             total_beats     <= 24'd0;
             beats_done      <= 24'd0;
@@ -207,7 +216,17 @@ module axi_dma_rd
                     if (bytes_remaining != 24'd0) begin
                         burst_len <= capped_beats[7:0] - 8'd1;
                         beat_cnt  <= 8'd0;
+                        // load the AR output registers (presented in S_SEND_AR)
+                        arlen_q   <= capped_beats[7:0] - 8'd1;
+                        araddr_q  <= cur_addr;
+                        arid_q    <= tag_r;
+                        arvalid_q <= 1'b1;
                     end
+                end
+
+                S_SEND_AR: begin
+                    if (arvalid_q && m_axi_arready)
+                        arvalid_q <= 1'b0;
                 end
 
                 // ---------------------------------------------------------
@@ -249,12 +268,14 @@ module axi_dma_rd
     // =======================================================================
     //  AXI4 AR channel outputs
     // =======================================================================
-    assign m_axi_arid    = tag_r;
-    assign m_axi_araddr  = cur_addr;
-    assign m_axi_arlen   = burst_len;
+    // AR channel outputs are registered (loaded in S_CALC_BURSTS, valid in
+    // S_SEND_AR): no internal logic sits on the interconnect's AR inputs.
+    assign m_axi_arid    = arid_q;
+    assign m_axi_araddr  = araddr_q;
+    assign m_axi_arlen   = arlen_q;
     assign m_axi_arsize  = axi_size_from_bytes(BYTES_PER_BEAT);
     assign m_axi_arburst = AXI_BURST_INCR;
-    assign m_axi_arvalid = (state == S_SEND_AR);
+    assign m_axi_arvalid = arvalid_q;
 
     // =======================================================================
     //  R channel -> data output with backpressure

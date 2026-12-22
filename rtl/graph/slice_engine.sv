@@ -45,8 +45,10 @@ module slice_engine #(
     // =========================================================================
     typedef enum logic [2:0] {
         SL_IDLE,
-        SL_READ,
-        SL_WRITE,
+        SL_READ,       // register the read request
+        SL_READ2,      // request on the SRAM this cycle, data valid next cycle
+        SL_WRITE,      // register the write (data valid this cycle)
+        SL_WRITE2,     // write on the SRAM this cycle
         SL_NEXT_ROW,
         SL_DONE
     } sl_state_t;
@@ -67,6 +69,8 @@ module slice_engine #(
     // Working registers
     // =========================================================================
     logic [15:0] row_idx;       // current row (0..num_rows-1)
+    logic [15:0] r_src_row_q;   // row_idx * src_row_len (registered, one multiply)
+    logic [15:0] r_dst_row_q;   // row_idx * dst_row_len (registered, one multiply)
     logic [15:0] byte_idx;      // current byte within the slice (0..dst_row_len-1)
 
     // =========================================================================
@@ -90,13 +94,13 @@ module slice_engine #(
                     state_next = SL_READ;
             end
 
-            SL_READ: begin
-                // Issue SRAM read; data available next cycle
-                state_next = SL_WRITE;
-            end
+            SL_READ:  state_next = SL_READ2;
+            SL_READ2: state_next = SL_WRITE;
 
-            SL_WRITE: begin
-                // Write the read byte to dst; check if row is complete
+            SL_WRITE: state_next = SL_WRITE2;
+
+            SL_WRITE2: begin
+                // Write landed; check if row is complete
                 if (byte_idx >= r_dst_row_len - 16'd1)
                     state_next = SL_NEXT_ROW;
                 else
@@ -119,38 +123,45 @@ module slice_engine #(
     end
 
     // =========================================================================
-    // Output logic (combinational)
+    // Status (combinational); the SRAM port outputs are registered below so
+    // that no engine logic sits directly on the shared SRAM port pins
     // =========================================================================
     always_comb begin
-        sram_rd_en   = 1'b0;
-        sram_rd_addr = '0;
-        sram_wr_en   = 1'b0;
-        sram_wr_addr = '0;
-        sram_wr_data = '0;
-        busy         = (state != SL_IDLE);
-        done         = (state == SL_DONE);
+        busy = (state != SL_IDLE);
+        done = (state == SL_DONE);
+    end
 
-        case (state)
-            SL_READ: begin
-                // Read src_base + row_idx * src_row_len + start_offset + byte_idx
-                sram_rd_en   = 1'b1;
-                sram_rd_addr = r_src_base[SRAM0_AW-1:0] +
-                               row_idx[SRAM0_AW-1:0] * r_src_row_len[SRAM0_AW-1:0] +
-                               r_start_offset[SRAM0_AW-1:0] +
-                               byte_idx[SRAM0_AW-1:0];
-            end
-
-            SL_WRITE: begin
-                // Write to dst_base + row_idx * dst_row_len + byte_idx
-                sram_wr_en   = 1'b1;
-                sram_wr_addr = r_dst_base[SRAM0_AW-1:0] +
-                               row_idx[SRAM0_AW-1:0] * r_dst_row_len[SRAM0_AW-1:0] +
-                               byte_idx[SRAM0_AW-1:0];
-                sram_wr_data = sram_rd_data;
-            end
-
-            default: ;
-        endcase
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_rd_en   <= 1'b0;
+            sram_rd_addr <= '0;
+            sram_wr_en   <= 1'b0;
+            sram_wr_addr <= '0;
+            sram_wr_data <= '0;
+        end else begin
+            // one-cycle pulses: asserted in the issue state, on the SRAM in the next
+            sram_rd_en <= 1'b0;
+            sram_wr_en <= 1'b0;
+            case (state)
+                SL_READ: begin
+                    // Read src_base + row_idx * src_row_len + start_offset + byte_idx
+                    sram_rd_en   <= 1'b1;
+                    sram_rd_addr <= r_src_base[SRAM0_AW-1:0] +
+                                   r_src_row_q +
+                                   r_start_offset[SRAM0_AW-1:0] +
+                                   byte_idx[SRAM0_AW-1:0];
+                end
+                SL_WRITE: begin
+                    // Write to dst_base + row_idx * dst_row_len + byte_idx
+                    sram_wr_en   <= 1'b1;
+                    sram_wr_addr <= r_dst_base[SRAM0_AW-1:0] +
+                                   r_dst_row_q +
+                                   byte_idx[SRAM0_AW-1:0];
+                    sram_wr_data <= sram_rd_data;      // read data is valid in this cycle
+                end
+                default: ;
+            endcase
+        end
     end
 
     // =========================================================================
@@ -177,6 +188,8 @@ module slice_engine #(
                         r_start_offset <= cmd_start_offset;
                         r_num_rows     <= cmd_num_rows;
                         row_idx        <= '0;
+                    r_src_row_q    <= '0;
+                    r_dst_row_q    <= '0;
                         byte_idx       <= '0;
                     end
                 end
@@ -185,14 +198,17 @@ module slice_engine #(
                     // SRAM read issued combinationally; data available next cycle
                 end
 
-                SL_WRITE: begin
-                    // Advance byte counter
+                SL_WRITE2: begin
+                    // Write landed; advance byte counter
                     byte_idx <= byte_idx + 16'd1;
                 end
 
                 SL_NEXT_ROW: begin
                     row_idx  <= row_idx + 16'd1;
                     byte_idx <= '0;
+                    // next row's offsets: one multiply each, registered
+                    r_src_row_q <= (row_idx + 16'd1) * r_src_row_len;
+                    r_dst_row_q <= (row_idx + 16'd1) * r_dst_row_len;
                 end
 
                 default: ;

@@ -359,7 +359,12 @@ class GraphCompiler:
         # 2. Quantize initializers
         quant_data = {}
         for name, arr in self.initializers.items():
-            if arr.dtype in (np.float32, np.float64):
+            if arr.size == 0:
+                # empty initializers (e.g. Resize roi/scales when sizes is
+                # given) carry no data: keep as-is, nothing to quantize
+                quant_data[name] = arr
+                self.quant_scales[name] = 1.0
+            elif arr.dtype in (np.float32, np.float64):
                 q, scale = quantize_int8(arr.flatten().astype(np.float32))
                 quant_data[name] = q.reshape(arr.shape)
                 self.quant_scales[name] = scale
@@ -373,8 +378,8 @@ class GraphCompiler:
 
         # 3. Allocate DDR for weights/biases
         for name, arr in quant_data.items():
-            if arr.dtype == np.int64:
-                continue  # skip shape constants
+            if arr.dtype == np.int64 or arr.size == 0:
+                continue  # skip shape constants / empty tensors
             data = arr.astype(np.int8).tobytes()
             self._alloc_ddr(name, data)
 
@@ -616,7 +621,12 @@ class GraphCompiler:
         # 1. Quantize initializers (same rule as the default path)
         quant_data = {}
         for name, arr in self.initializers.items():
-            if arr.dtype in (np.float32, np.float64):
+            if arr.size == 0:
+                # empty initializers (e.g. Resize roi/scales when sizes is
+                # given) carry no data: keep as-is, nothing to quantize
+                quant_data[name] = arr
+                self.quant_scales[name] = 1.0
+            elif arr.dtype in (np.float32, np.float64):
                 q, scale = quantize_int8(arr.flatten().astype(np.float32))
                 quant_data[name] = q.reshape(arr.shape)
                 self.quant_scales[name] = scale
@@ -629,7 +639,7 @@ class GraphCompiler:
 
         # 2. DDR for weights/biases
         for name, arr in quant_data.items():
-            if arr.dtype == np.int64:
+            if arr.dtype == np.int64 or arr.size == 0:
                 continue
             self._alloc_ddr(name, arr.astype(np.int8).tobytes())
 
@@ -1916,9 +1926,11 @@ class GraphCompiler:
         out_id = self._add_tdesc(output_name, 0, out_sram, out_size,
                                 list(out_shape), len(out_shape))
 
-        # Encode: imm0 = (in_H << 8) | in_W, imm1 = (out_H << 8) | out_W
-        imm0 = ((H & 0xFF) << 8) | (W_dim & 0xFF)
-        imm1 = ((out_H & 0xFF) << 8) | (out_W & 0xFF)
+        # Encoding expected by graph_dispatch GD_EXEC_RESIZE:
+        #   rz_cmd_out_H = imm0 (16 bit), rz_cmd_out_W = imm1[15:0]
+        # (the input H/W come from the source tensor descriptor's shape)
+        imm0 = out_H & 0xFFFF
+        imm1 = out_W & 0xFFFF
 
         self._emit(encode_instr(OP_G_RESIZE_NEAREST, src0=in_id, dst=out_id,
                                 imm0=imm0, imm1=imm1))

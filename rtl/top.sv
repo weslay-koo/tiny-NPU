@@ -877,29 +877,113 @@ module top
     wire [7:0]  gp_ew_wr_data;
     wire [7:0]  gp_ew_rd_data;
     assign gp_ew_rd_data = gemm_sram_dout;
-    assign dbg_ok = ~gm_busy & ~dma_ld_active & (dma_st_state == DD_IDLE) & ~graph_mode;
     wire        gemm_dbg_rd   = gemm_srd & dbg_ok;
     wire        gemm_dbg_wr   = gemm_swr & dbg_ok;
-    wire        gemm_sram_rd_en   = gm_rd_en | dma_st_rd_en_q | gp_ew_rd_en | gemm_dbg_rd;
-    wire [15:0] gemm_sram_rd_addr = gm_rd_en       ? gm_rd_addr
+    // Operator-engine SRAM port signals (declared here for the arbitration below)
+    logic        sm_rd_en, sm_wr_en, sm_busy, sm_scr_wr_en, sm_scr_rd_en;
+    logic [15:0] sm_rd_addr, sm_wr_addr, sm_scr_wr_addr, sm_scr_rd_addr;
+    logic [7:0]  sm_wr_data;
+    logic [15:0] sm_scr_wr_data, sm_scr_rd_data;
+    logic        re_rd_en, re_wr_en;
+    logic [15:0] re_rd_addr, re_wr_addr;
+    logic [7:0]  re_wr_data;
+    logic        me_rd_en, me_wr_en;
+    logic [15:0] me_rd_addr, me_wr_addr;
+    logic [7:0]  me_wr_data;
+    logic        ga_rd_en, ga_wr_en;
+    logic [15:0] ga_rd_addr, ga_wr_addr;
+    logic [7:0]  ga_wr_data;
+    logic        sl_rd_en, sl_wr_en;
+    logic [15:0] sl_rd_addr, sl_wr_addr;
+    logic [7:0]  sl_wr_data;
+    logic        ct_rd_en, ct_wr_en;
+    logic [15:0] ct_rd_addr, ct_wr_addr;
+    logic [7:0]  ct_wr_data;
+    logic        ap_rd_en, ap_wr_en;
+    logic [15:0] ap_rd_addr, ap_wr_addr;
+    logic [7:0]  ap_wr_data;
+    logic        mp_rd_en, mp_wr_en;
+    logic [15:0] mp_rd_addr, mp_wr_addr;
+    logic [7:0]  mp_wr_data;
+    logic        pd_rd_en, pd_wr_en;
+    logic [15:0] pd_rd_addr, pd_wr_addr;
+    logic [7:0]  pd_wr_data;
+    logic        rz_rd_en, rz_wr_en;
+    logic [15:0] rz_rd_addr, rz_wr_addr;
+    logic [7:0]  rz_wr_data;
+    logic        ca_rd_en, ca_wr_en;
+    logic [15:0] ca_rd_addr, ca_wr_addr;
+    logic [7:0]  ca_wr_data;
+
+    // Data SRAM port arbitration.  Priority (read and write alike):
+    //   graph element-wise > GEMM > softmax > reduce > math > gather > slice >
+    //   concat > avgpool > maxpool > pad > resize > cast > DMA bridge > debug.
+    // The ports are not arbitrated for concurrent access: the serial
+    // dispatcher runs one op at a time, GEMM and DMA never overlap, and the
+    // debug port is closed in graph mode; the priority only decides who wins
+    // if that rule is ever violated.
+    // One-hot selects keep the priority order (sm > re > me > ga > sl > ct >
+    // ap > mp > pd > rz > ca) but turn the 11-deep ternary chain into an
+    // AND-OR structure: the data path is now two logic levels for every engine.
+    wire sel_sm = sm_rd_en | sm_wr_en;
+    wire sel_re = (re_rd_en | re_wr_en) & ~sel_sm;
+    wire sel_me = (me_rd_en | me_wr_en) & ~(sel_sm | sel_re);
+    wire sel_ga = (ga_rd_en | ga_wr_en) & ~(sel_sm | sel_re | sel_me);
+    wire sel_sl = (sl_rd_en | sl_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga);
+    wire sel_ct = (ct_rd_en | ct_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl);
+    wire sel_ap = (ap_rd_en | ap_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl | sel_ct);
+    wire sel_mp = (mp_rd_en | mp_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl | sel_ct | sel_ap);
+    wire sel_pd = (pd_rd_en | pd_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl | sel_ct | sel_ap | sel_mp);
+    wire sel_rz = (rz_rd_en | rz_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl | sel_ct | sel_ap | sel_mp | sel_pd);
+    wire sel_ca = (ca_rd_en | ca_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl | sel_ct | sel_ap | sel_mp | sel_pd | sel_rz);
+    wire        eng_rd_en   = (sel_sm & sm_rd_en) | (sel_re & re_rd_en) | (sel_me & me_rd_en) | (sel_ga & ga_rd_en) |
+                              (sel_sl & sl_rd_en) | (sel_ct & ct_rd_en) | (sel_ap & ap_rd_en) | (sel_mp & mp_rd_en) |
+                              (sel_pd & pd_rd_en) | (sel_rz & rz_rd_en) | (sel_ca & ca_rd_en);
+    wire [15:0] eng_rd_addr = ({16{sel_sm & sm_rd_en}} & sm_rd_addr) | ({16{sel_re & re_rd_en}} & re_rd_addr) |
+                              ({16{sel_me & me_rd_en}} & me_rd_addr) | ({16{sel_ga & ga_rd_en}} & ga_rd_addr) |
+                              ({16{sel_sl & sl_rd_en}} & sl_rd_addr) | ({16{sel_ct & ct_rd_en}} & ct_rd_addr) |
+                              ({16{sel_ap & ap_rd_en}} & ap_rd_addr) | ({16{sel_mp & mp_rd_en}} & mp_rd_addr) |
+                              ({16{sel_pd & pd_rd_en}} & pd_rd_addr) | ({16{sel_rz & rz_rd_en}} & rz_rd_addr) |
+                              ({16{sel_ca & ca_rd_en}} & ca_rd_addr);
+    wire        eng_wr_en   = (sel_sm & sm_wr_en) | (sel_re & re_wr_en) | (sel_me & me_wr_en) | (sel_ga & ga_wr_en) |
+                              (sel_sl & sl_wr_en) | (sel_ct & ct_wr_en) | (sel_ap & ap_wr_en) | (sel_mp & mp_wr_en) |
+                              (sel_pd & pd_wr_en) | (sel_rz & rz_wr_en) | (sel_ca & ca_wr_en);
+    wire [15:0] eng_wr_addr = ({16{sel_sm & sm_wr_en}} & sm_wr_addr) | ({16{sel_re & re_wr_en}} & re_wr_addr) |
+                              ({16{sel_me & me_wr_en}} & me_wr_addr) | ({16{sel_ga & ga_wr_en}} & ga_wr_addr) |
+                              ({16{sel_sl & sl_wr_en}} & sl_wr_addr) | ({16{sel_ct & ct_wr_en}} & ct_wr_addr) |
+                              ({16{sel_ap & ap_wr_en}} & ap_wr_addr) | ({16{sel_mp & mp_wr_en}} & mp_wr_addr) |
+                              ({16{sel_pd & pd_wr_en}} & pd_wr_addr) | ({16{sel_rz & rz_wr_en}} & rz_wr_addr) |
+                              ({16{sel_ca & ca_wr_en}} & ca_wr_addr);
+    wire [7:0]  eng_wr_data = ({8{sel_sm & sm_wr_en}} & sm_wr_data) | ({8{sel_re & re_wr_en}} & re_wr_data) |
+                              ({8{sel_me & me_wr_en}} & me_wr_data) | ({8{sel_ga & ga_wr_en}} & ga_wr_data) |
+                              ({8{sel_sl & sl_wr_en}} & sl_wr_data) | ({8{sel_ct & ct_wr_en}} & ct_wr_data) |
+                              ({8{sel_ap & ap_wr_en}} & ap_wr_data) | ({8{sel_mp & mp_wr_en}} & mp_wr_data) |
+                              ({8{sel_pd & pd_wr_en}} & pd_wr_data) | ({8{sel_rz & rz_wr_en}} & rz_wr_data) |
+                              ({8{sel_ca & ca_wr_en}} & ca_wr_data);
+    assign dbg_ok = ~gm_busy & ~dma_ld_active & (dma_st_state == DD_IDLE) & ~graph_mode & ~eng_wr_en & ~eng_rd_en;
+    wire        gemm_sram_rd_en   = gp_ew_rd_en | gm_rd_en | eng_rd_en | dma_st_rd_en_q | gemm_dbg_rd;
+    wire [15:0] gemm_sram_rd_addr = gp_ew_rd_en     ? gp_ew_rd_addr
+                                  : gm_rd_en       ? gm_rd_addr
+                                  : eng_rd_en      ? eng_rd_addr
                                   : dma_st_rd_en_q ? dma_st_rd_addr_q
-                                  : gp_ew_rd_en   ? gp_ew_rd_addr
                                   :                 gemm_saddr;
-    wire        gemm_sram_wr_en   = gm_wr_en | dma_ld_wr_req | gp_ew_wr_en | gemm_dbg_wr;
-    wire [15:0] gemm_sram_wr_addr = gm_wr_en       ? gm_wr_addr
+    wire        gemm_sram_wr_en   = gp_ew_wr_en | gm_wr_en | eng_wr_en | dma_ld_wr_req | gemm_dbg_wr;
+    wire [15:0] gemm_sram_wr_addr = gp_ew_wr_en     ? gp_ew_wr_addr
+                                  : gm_wr_en       ? gm_wr_addr
+                                  : eng_wr_en      ? eng_wr_addr
                                   : dma_ld_wr_req ? dma_ld_wr_addr
-                                  : gp_ew_wr_en   ? gp_ew_wr_addr
                                   :                 gemm_saddr;
-    wire [7:0]  gemm_sram_wr_data = gm_wr_en       ? gm_wr_data
+    wire [7:0]  gemm_sram_wr_data = gp_ew_wr_en     ? gp_ew_wr_data
+                                  : gm_wr_en       ? gm_wr_data
+                                  : eng_wr_en      ? eng_wr_data
                                   : dma_ld_wr_req ? dma_ld_wr_data
-                                  : gp_ew_wr_en   ? gp_ew_wr_data
                                   :                 gemm_sdata;
     // Write port register stage: the DMA byte mux and the debug data register
     // end at a flip-flop instead of the SRAM data pin.  A write requested in
     // cycle T is committed at the end of cycle T.
     logic       sram_we_q;
     logic [15:0] sram_addr_q;
-    logic [7:0] sram_din_q;
+    logic [7:0]  sram_din_q;
     always_ff @(posedge clk or negedge rst_int_n) begin
         if (!rst_int_n) begin
             sram_we_q   <= 1'b0;
@@ -1050,7 +1134,10 @@ module top
     logic [127:0] gl_cap, gl_lo;     // captured beat / TD low half
     logic        gl_writing;         // SRAM write of the last captured beat
     logic        gl_wr_entry;        // the captured TD beat completes an entry
-    logic [15:0] gl_waddr;           // write address latched with the capture
+    // The write address drives the program SRAM and tensor table BRAM
+    // columns; replicate it so no long route runs from one register to a
+    // distant BRAM address pin.
+    (* max_fanout = 4 *) logic [15:0] gl_waddr;   // write address latched with the capture
     logic [15:0] graph_prog_len;
     logic        graph_start_r;
     assign       gl_busy = (gl_state != GL_IDLE);
@@ -1160,6 +1247,33 @@ module top
     logic [9:0]   prog_rd_addr;
     logic         prog_rd_en;
     logic [127:0] prog_rd_data;
+    // Loader write register stage: the program SRAM and the tensor table
+    // inputs come from registers placed next to them (the loader beats are
+    // two cycles apart, so the extra cycle costs nothing).  The host only
+    // starts the graph after gl_busy clears, which is long after the last
+    // write has landed.
+    logic        prog_we_q, td_we_q;
+    logic [9:0]  prog_addr_q;
+    logic [127:0] prog_din_q;
+    logic [7:0]  td_addr_q;
+    logic [255:0] td_din_q;
+    always_ff @(posedge clk or negedge rst_int_n) begin
+        if (!rst_int_n) begin
+            prog_we_q   <= 1'b0;
+            prog_addr_q <= '0;
+            prog_din_q  <= '0;
+            td_we_q     <= 1'b0;
+            td_addr_q   <= '0;
+            td_din_q    <= '0;
+        end else begin
+            prog_we_q   <= gl_prog_we;
+            prog_addr_q <= gl_waddr[9:0];
+            prog_din_q  <= gl_cap;
+            td_we_q     <= gl_td_we;
+            td_addr_q   <= gl_waddr[7:0];
+            td_din_q    <= gl_td_word;
+        end
+    end
     sram_dp #(.DEPTH(1024), .WIDTH(128)) u_prog_sram (
         .clk    (clk),
         .en_a   (prog_rd_en),
@@ -1167,10 +1281,10 @@ module top
         .addr_a (prog_rd_addr),
         .din_a  (128'd0),
         .dout_a (prog_rd_data),
-        .en_b   (gl_prog_we),
-        .we_b   (gl_prog_we),
-        .addr_b (gl_waddr[9:0]),
-        .din_b  (gl_cap),
+        .en_b   (prog_we_q),
+        .we_b   (prog_we_q),
+        .addr_b (prog_addr_q),
+        .din_b  (prog_din_q),
         .dout_b ()
     );
 
@@ -1180,9 +1294,9 @@ module top
     tensor_table u_tensor_table (
         .clk      (clk),
         .rst_n    (rst_int_n),
-        .wr_en    (gl_td_we),
-        .wr_addr  (gl_waddr[7:0]),
-        .wr_data  (gl_td_word),
+        .wr_en    (td_we_q),
+        .wr_addr  (td_addr_q),
+        .wr_data  (td_din_q),
         .rd0_addr (td_rd0_addr),
         .rd0_data (td_rd0_data),
         .rd1_addr (td_rd1_addr),
@@ -1193,6 +1307,25 @@ module top
 
     // graph_top
     logic gp_sm_valid, gp_re_valid, gp_me_valid, gp_ga_valid, gp_sl_valid, gp_ct_valid;
+    logic [15:0] gp_sm_src_base, gp_sm_dst_base, gp_sm_length;
+    logic [7:0]  gp_sm_dtype;
+    logic [7:0]  gp_re_opcode;
+    logic [15:0] gp_re_src_base, gp_re_dst_base, gp_re_reduce_dim, gp_re_outer_count;
+    logic [7:0]  gp_me_opcode;
+    logic [15:0] gp_me_src_base, gp_me_dst_base, gp_me_length;
+    logic [7:0]  gp_me_dtype;
+    logic [15:0] gp_ga_src_base, gp_ga_idx_base, gp_ga_dst_base, gp_ga_num_indices, gp_ga_row_size, gp_ga_num_rows;
+    logic [15:0] gp_sl_src_base, gp_sl_dst_base, gp_sl_src_row_len, gp_sl_dst_row_len, gp_sl_start_offset, gp_sl_num_rows;
+    logic [15:0] gp_ct_src0_base, gp_ct_src1_base, gp_ct_dst_base, gp_ct_src0_row_len, gp_ct_src1_row_len, gp_ct_num_rows;
+    logic [15:0] gp_ap_src_base, gp_ap_dst_base, gp_ap_c, gp_ap_h, gp_ap_w;
+    logic [7:0]  gp_ap_kh, gp_ap_kw, gp_ap_sh, gp_ap_sw;
+    logic [15:0] gp_mp_src_base, gp_mp_dst_base, gp_mp_c, gp_mp_h, gp_mp_w;
+    logic [7:0]  gp_mp_kh, gp_mp_kw, gp_mp_sh, gp_mp_sw;
+    logic [15:0] gp_pd_src_base, gp_pd_dst_base, gp_pd_c, gp_pd_h, gp_pd_w;
+    logic [7:0]  gp_pd_top, gp_pd_bottom, gp_pd_left, gp_pd_right;
+    logic [15:0] gp_rz_src_base, gp_rz_dst_base, gp_rz_c, gp_rz_in_h, gp_rz_in_w, gp_rz_out_h, gp_rz_out_w;
+    logic [15:0] gp_ca_src_base, gp_ca_dst_base, gp_ca_length;
+    logic [7:0]  gp_ca_src_dtype, gp_ca_dst_dtype;
     logic gp_ap_valid, gp_mp_valid, gp_pd_valid, gp_rz_valid, gp_ca_valid;
     logic gp_sm_done,  gp_re_done,  gp_me_done,  gp_ga_done,  gp_sl_done,  gp_ct_done;
     logic gp_ap_done,  gp_mp_done,  gp_pd_done,  gp_rz_done,  gp_ca_done;
@@ -1271,97 +1404,97 @@ module top
         .gm_cmd_dtype   (gp_gm_dtype),
         .gm_done        (gm_done | gp_gm_ack_r),
         .sm_cmd_valid   (gp_sm_valid),
-        .sm_src_base    (),
-        .sm_dst_base    (),
-        .sm_length      (),
-        .sm_cmd_dtype   (),
+        .sm_src_base    (gp_sm_src_base),
+        .sm_dst_base    (gp_sm_dst_base),
+        .sm_length      (gp_sm_length),
+        .sm_cmd_dtype   (gp_sm_dtype),
         .sm_done        (gp_sm_done),
         .re_cmd_valid   (gp_re_valid),
-        .re_cmd_opcode  (),
-        .re_cmd_src_base(),
-        .re_cmd_dst_base(),
-        .re_cmd_reduce_dim(),
-        .re_cmd_outer_count(),
+        .re_cmd_opcode  (gp_re_opcode),
+        .re_cmd_src_base(gp_re_src_base),
+        .re_cmd_dst_base(gp_re_dst_base),
+        .re_cmd_reduce_dim(gp_re_reduce_dim),
+        .re_cmd_outer_count(gp_re_outer_count),
         .re_done        (gp_re_done),
         .me_cmd_valid   (gp_me_valid),
-        .me_cmd_opcode  (),
-        .me_cmd_src_base(),
-        .me_cmd_dst_base(),
-        .me_cmd_length  (),
-        .me_cmd_dtype   (),
+        .me_cmd_opcode  (gp_me_opcode),
+        .me_cmd_src_base(gp_me_src_base),
+        .me_cmd_dst_base(gp_me_dst_base),
+        .me_cmd_length  (gp_me_length),
+        .me_cmd_dtype   (gp_me_dtype),
         .me_done        (gp_me_done),
         .ga_cmd_valid   (gp_ga_valid),
-        .ga_cmd_src_base(),
-        .ga_cmd_idx_base(),
-        .ga_cmd_dst_base(),
-        .ga_cmd_num_indices(),
-        .ga_cmd_row_size(),
-        .ga_cmd_num_rows(),
+        .ga_cmd_src_base(gp_ga_src_base),
+        .ga_cmd_idx_base(gp_ga_idx_base),
+        .ga_cmd_dst_base(gp_ga_dst_base),
+        .ga_cmd_num_indices(gp_ga_num_indices),
+        .ga_cmd_row_size(gp_ga_row_size),
+        .ga_cmd_num_rows(gp_ga_num_rows),
         .ga_done        (gp_ga_done),
         .sl_cmd_valid   (gp_sl_valid),
-        .sl_cmd_src_base(),
-        .sl_cmd_dst_base(),
-        .sl_cmd_src_row_len(),
-        .sl_cmd_dst_row_len(),
-        .sl_cmd_start_offset(),
-        .sl_cmd_num_rows(),
+        .sl_cmd_src_base(gp_sl_src_base),
+        .sl_cmd_dst_base(gp_sl_dst_base),
+        .sl_cmd_src_row_len(gp_sl_src_row_len),
+        .sl_cmd_dst_row_len(gp_sl_dst_row_len),
+        .sl_cmd_start_offset(gp_sl_start_offset),
+        .sl_cmd_num_rows(gp_sl_num_rows),
         .sl_done        (gp_sl_done),
         .ct_cmd_valid   (gp_ct_valid),
-        .ct_cmd_src0_base(),
-        .ct_cmd_src1_base(),
-        .ct_cmd_dst_base(),
-        .ct_cmd_src0_row_len(),
-        .ct_cmd_src1_row_len(),
-        .ct_cmd_num_rows(),
+        .ct_cmd_src0_base(gp_ct_src0_base),
+        .ct_cmd_src1_base(gp_ct_src1_base),
+        .ct_cmd_dst_base(gp_ct_dst_base),
+        .ct_cmd_src0_row_len(gp_ct_src0_row_len),
+        .ct_cmd_src1_row_len(gp_ct_src1_row_len),
+        .ct_cmd_num_rows(gp_ct_num_rows),
         .ct_done        (gp_ct_done),
         .ap_cmd_valid   (gp_ap_valid),
-        .ap_cmd_src_base(),
-        .ap_cmd_dst_base(),
-        .ap_cmd_C       (),
-        .ap_cmd_H       (),
-        .ap_cmd_W       (),
-        .ap_cmd_kh      (),
-        .ap_cmd_kw      (),
-        .ap_cmd_sh      (),
-        .ap_cmd_sw      (),
+        .ap_cmd_src_base(gp_ap_src_base),
+        .ap_cmd_dst_base(gp_ap_dst_base),
+        .ap_cmd_C       (gp_ap_c),
+        .ap_cmd_H       (gp_ap_h),
+        .ap_cmd_W       (gp_ap_w),
+        .ap_cmd_kh      (gp_ap_kh),
+        .ap_cmd_kw      (gp_ap_kw),
+        .ap_cmd_sh      (gp_ap_sh),
+        .ap_cmd_sw      (gp_ap_sw),
         .ap_done        (gp_ap_done),
         .mp_cmd_valid   (gp_mp_valid),
-        .mp_cmd_src_base(),
-        .mp_cmd_dst_base(),
-        .mp_cmd_C       (),
-        .mp_cmd_H       (),
-        .mp_cmd_W       (),
-        .mp_cmd_kh      (),
-        .mp_cmd_kw      (),
-        .mp_cmd_sh      (),
-        .mp_cmd_sw      (),
+        .mp_cmd_src_base(gp_mp_src_base),
+        .mp_cmd_dst_base(gp_mp_dst_base),
+        .mp_cmd_C       (gp_mp_c),
+        .mp_cmd_H       (gp_mp_h),
+        .mp_cmd_W       (gp_mp_w),
+        .mp_cmd_kh      (gp_mp_kh),
+        .mp_cmd_kw      (gp_mp_kw),
+        .mp_cmd_sh      (gp_mp_sh),
+        .mp_cmd_sw      (gp_mp_sw),
         .mp_done        (gp_mp_done),
         .pd_cmd_valid   (gp_pd_valid),
-        .pd_cmd_src_base(),
-        .pd_cmd_dst_base(),
-        .pd_cmd_C       (),
-        .pd_cmd_H       (),
-        .pd_cmd_W       (),
-        .pd_cmd_pad_top (),
-        .pd_cmd_pad_bottom(),
-        .pd_cmd_pad_left(),
-        .pd_cmd_pad_right(),
+        .pd_cmd_src_base(gp_pd_src_base),
+        .pd_cmd_dst_base(gp_pd_dst_base),
+        .pd_cmd_C       (gp_pd_c),
+        .pd_cmd_H       (gp_pd_h),
+        .pd_cmd_W       (gp_pd_w),
+        .pd_cmd_pad_top (gp_pd_top),
+        .pd_cmd_pad_bottom(gp_pd_bottom),
+        .pd_cmd_pad_left(gp_pd_left),
+        .pd_cmd_pad_right(gp_pd_right),
         .pd_done        (gp_pd_done),
         .rz_cmd_valid   (gp_rz_valid),
-        .rz_cmd_src_base(),
-        .rz_cmd_dst_base(),
-        .rz_cmd_C       (),
-        .rz_cmd_in_H    (),
-        .rz_cmd_in_W    (),
-        .rz_cmd_out_H   (),
-        .rz_cmd_out_W   (),
+        .rz_cmd_src_base(gp_rz_src_base),
+        .rz_cmd_dst_base(gp_rz_dst_base),
+        .rz_cmd_C       (gp_rz_c),
+        .rz_cmd_in_H    (gp_rz_in_h),
+        .rz_cmd_in_W    (gp_rz_in_w),
+        .rz_cmd_out_H   (gp_rz_out_h),
+        .rz_cmd_out_W   (gp_rz_out_w),
         .rz_done        (gp_rz_done),
         .ca_cmd_valid   (gp_ca_valid),
-        .ca_cmd_src_base(),
-        .ca_cmd_dst_base(),
-        .ca_cmd_length  (),
-        .ca_cmd_src_dtype(),
-        .ca_cmd_dst_dtype(),
+        .ca_cmd_src_base(gp_ca_src_base),
+        .ca_cmd_dst_base(gp_ca_dst_base),
+        .ca_cmd_length  (gp_ca_length),
+        .ca_cmd_src_dtype(gp_ca_src_dtype),
+        .ca_cmd_dst_dtype(gp_ca_dst_dtype),
         .ca_done        (gp_ca_done),
         .dma_cmd_valid  (gp_dma_cmd_valid),
         .dma_ddr_addr   (gp_dma_ddr_addr),
@@ -1394,17 +1527,273 @@ module top
 
     // Engines that are not implemented in this build: acknowledge each graph
     // command after a few cycles so the dispatcher keeps advancing.
-    engine_ack_stub u_gp_sm_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_sm_valid), .busy(), .done(gp_sm_done));
-    engine_ack_stub u_gp_re_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_re_valid), .busy(), .done(gp_re_done));
-    engine_ack_stub u_gp_me_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_me_valid), .busy(), .done(gp_me_done));
-    engine_ack_stub u_gp_ga_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_ga_valid), .busy(), .done(gp_ga_done));
-    engine_ack_stub u_gp_sl_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_sl_valid), .busy(), .done(gp_sl_done));
-    engine_ack_stub u_gp_ct_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_ct_valid), .busy(), .done(gp_ct_done));
-    engine_ack_stub u_gp_ap_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_ap_valid), .busy(), .done(gp_ap_done));
-    engine_ack_stub u_gp_mp_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_mp_valid), .busy(), .done(gp_mp_done));
-    engine_ack_stub u_gp_pd_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_pd_valid), .busy(), .done(gp_pd_done));
-    engine_ack_stub u_gp_rz_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_rz_valid), .busy(), .done(gp_rz_done));
-    engine_ack_stub u_gp_ca_ack (.clk(clk), .rst_n(rst_int_n), .cmd_valid(gp_ca_valid), .busy(), .done(gp_ca_done));
+    // ---- Graph operator engines (shared byte SRAM) -------------------------
+    // The engines share the internal reset through a fanout-limited copy so
+    // the soft-reset net does not become a high-fanout timing path.
+    (* max_fanout = 64 *) wire rst_eng = rst_int_n;
+    // Command fields come straight from graph_top.  Every engine uses the
+    // 1-cycle read latency of the data SRAM; writes go through the SRAM write
+    // register stage (one cycle after sram_wr_en).  The serial dispatcher
+    // runs one op at a time, so only one engine is ever active.
+
+    softmax_engine u_softmax (
+        .clk             (clk),
+        .rst_n           (rst_eng),
+        .cmd_valid       (gp_sm_valid),
+        .cmd_ready       (),
+        .length          (gp_sm_length),
+        .src_base        (gp_sm_src_base),
+        .dst_base        (gp_sm_dst_base),
+        .scale_factor    (16'd256),
+        .causal_mask_en  (1'b0),
+        .causal_limit    (16'd0),
+        .cmd_dtype       (gp_sm_dtype[1:0]),
+        .sram_rd_en      (sm_rd_en),
+        .sram_rd_addr    (sm_rd_addr),
+        .sram_rd_data    (gemm_sram_dout),
+        .sram_wr_en      (sm_wr_en),
+        .sram_wr_addr    (sm_wr_addr),
+        .sram_wr_data    (sm_wr_data),
+        .scratch_wr_en   (sm_scr_wr_en),
+        .scratch_wr_addr (sm_scr_wr_addr),
+        .scratch_wr_data (sm_scr_wr_data),
+        .scratch_rd_en   (sm_scr_rd_en),
+        .scratch_rd_addr (sm_scr_rd_addr),
+        .scratch_rd_data (sm_scr_rd_data),
+        .busy            (sm_busy),
+        .done            (gp_sm_done)
+    );
+    // Softmax scratch: 16-bit x 4096 (row maxima, sums, exp sums)
+    sram_dp #(.DEPTH(4096), .WIDTH(16)) u_softmax_scratch (
+        .clk    (clk),
+        .en_a   (sm_scr_rd_en),
+        .we_a   (1'b0),
+        .addr_a (sm_scr_rd_addr[11:0]),
+        .din_a  (16'd0),
+        .dout_a (sm_scr_rd_data),
+        .en_b   (sm_scr_wr_en),
+        .we_b   (sm_scr_wr_en),
+        .addr_b (sm_scr_wr_addr[11:0]),
+        .din_b  (sm_scr_wr_data),
+        .dout_b ()
+    );
+
+
+    reduce_engine #(.SRAM0_AW(16)) u_re (
+        .clk            (clk),
+        .rst_n          (rst_eng),
+        .cmd_valid      (gp_re_valid),
+        .cmd_opcode     (gp_re_opcode[7:0]),
+        .cmd_src_base   (gp_re_src_base),
+        .cmd_dst_base   (gp_re_dst_base),
+        .cmd_reduce_dim (gp_re_reduce_dim),
+        .cmd_outer_count(gp_re_outer_count),
+        .sram_rd_en     (re_rd_en),
+        .sram_rd_addr   (re_rd_addr),
+        .sram_rd_data   (gemm_sram_dout),
+        .sram_wr_en     (re_wr_en),
+        .sram_wr_addr   (re_wr_addr),
+        .sram_wr_data   (re_wr_data),
+        .busy           (),
+        .done           (gp_re_done)
+    );
+
+
+    math_engine #(.SRAM0_AW(16)) u_me (
+        .clk            (clk),
+        .rst_n          (rst_eng),
+        .cmd_valid      (gp_me_valid),
+        .cmd_opcode     (gp_me_opcode[7:0]),
+        .cmd_src_base   (gp_me_src_base),
+        .cmd_dst_base   (gp_me_dst_base),
+        .cmd_length     (gp_me_length),
+        .cmd_dtype      (gp_me_dtype[1:0]),
+        .sram_rd_en     (me_rd_en),
+        .sram_rd_addr   (me_rd_addr),
+        .sram_rd_data   (gemm_sram_dout),
+        .sram_wr_en     (me_wr_en),
+        .sram_wr_addr   (me_wr_addr),
+        .sram_wr_data   (me_wr_data),
+        .busy           (),
+        .done           (gp_me_done)
+    );
+
+
+    gather_engine #(.SRAM0_AW(16)) u_ga (
+        .clk            (clk),
+        .rst_n          (rst_eng),
+        .cmd_valid      (gp_ga_valid),
+        .cmd_src_base   (gp_ga_src_base),
+        .cmd_idx_base   (gp_ga_idx_base),
+        .cmd_dst_base   (gp_ga_dst_base),
+        .cmd_num_indices(gp_ga_num_indices),
+        .cmd_row_size   (gp_ga_row_size),
+        .cmd_num_rows   (gp_ga_num_rows),
+        .sram_rd_en     (ga_rd_en),
+        .sram_rd_addr   (ga_rd_addr),
+        .sram_rd_data   (gemm_sram_dout),
+        .sram_wr_en     (ga_wr_en),
+        .sram_wr_addr   (ga_wr_addr),
+        .sram_wr_data   (ga_wr_data),
+        .busy           (),
+        .done           (gp_ga_done)
+    );
+
+
+    slice_engine #(.SRAM0_AW(16)) u_sl (
+        .clk            (clk),
+        .rst_n          (rst_eng),
+        .cmd_valid      (gp_sl_valid),
+        .cmd_src_base   (gp_sl_src_base),
+        .cmd_dst_base   (gp_sl_dst_base),
+        .cmd_src_row_len(gp_sl_src_row_len),
+        .cmd_dst_row_len(gp_sl_dst_row_len),
+        .cmd_start_offset(gp_sl_start_offset),
+        .cmd_num_rows   (gp_sl_num_rows),
+        .sram_rd_en     (sl_rd_en),
+        .sram_rd_addr   (sl_rd_addr),
+        .sram_rd_data   (gemm_sram_dout),
+        .sram_wr_en     (sl_wr_en),
+        .sram_wr_addr   (sl_wr_addr),
+        .sram_wr_data   (sl_wr_data),
+        .busy           (),
+        .done           (gp_sl_done)
+    );
+
+
+    concat_engine #(.SRAM0_AW(16)) u_ct (
+        .clk            (clk),
+        .rst_n          (rst_eng),
+        .cmd_valid      (gp_ct_valid),
+        .cmd_src0_base  (gp_ct_src0_base),
+        .cmd_src1_base  (gp_ct_src1_base),
+        .cmd_dst_base   (gp_ct_dst_base),
+        .cmd_src0_row_len(gp_ct_src0_row_len),
+        .cmd_src1_row_len(gp_ct_src1_row_len),
+        .cmd_num_rows   (gp_ct_num_rows),
+        .sram_rd_en     (ct_rd_en),
+        .sram_rd_addr   (ct_rd_addr),
+        .sram_rd_data   (gemm_sram_dout),
+        .sram_wr_en     (ct_wr_en),
+        .sram_wr_addr   (ct_wr_addr),
+        .sram_wr_data   (ct_wr_data),
+        .busy           (),
+        .done           (gp_ct_done)
+    );
+
+
+    avgpool2d_engine #(.SRAM0_AW(16)) u_ap (
+        .clk            (clk),
+        .rst_n          (rst_eng),
+        .cmd_valid      (gp_ap_valid),
+        .cmd_src_base   (gp_ap_src_base),
+        .cmd_dst_base   (gp_ap_dst_base),
+        .cmd_C          (gp_ap_c),
+        .cmd_H          (gp_ap_h),
+        .cmd_W          (gp_ap_w),
+        .cmd_kh         (gp_ap_kh),
+        .cmd_kw         (gp_ap_kw),
+        .cmd_sh         (gp_ap_sh),
+        .cmd_sw         (gp_ap_sw),
+        .sram_rd_en     (ap_rd_en),
+        .sram_rd_addr   (ap_rd_addr),
+        .sram_rd_data   (gemm_sram_dout),
+        .sram_wr_en     (ap_wr_en),
+        .sram_wr_addr   (ap_wr_addr),
+        .sram_wr_data   (ap_wr_data),
+        .busy           (),
+        .done           (gp_ap_done)
+    );
+
+
+    maxpool2d_engine #(.SRAM0_AW(16)) u_mp (
+        .clk            (clk),
+        .rst_n          (rst_eng),
+        .cmd_valid      (gp_mp_valid),
+        .cmd_src_base   (gp_mp_src_base),
+        .cmd_dst_base   (gp_mp_dst_base),
+        .cmd_C          (gp_mp_c),
+        .cmd_H          (gp_mp_h),
+        .cmd_W          (gp_mp_w),
+        .cmd_kh         (gp_mp_kh),
+        .cmd_kw         (gp_mp_kw),
+        .cmd_sh         (gp_mp_sh),
+        .cmd_sw         (gp_mp_sw),
+        .sram_rd_en     (mp_rd_en),
+        .sram_rd_addr   (mp_rd_addr),
+        .sram_rd_data   (gemm_sram_dout),
+        .sram_wr_en     (mp_wr_en),
+        .sram_wr_addr   (mp_wr_addr),
+        .sram_wr_data   (mp_wr_data),
+        .busy           (),
+        .done           (gp_mp_done)
+    );
+
+
+    pad_engine #(.SRAM0_AW(16)) u_pd (
+        .clk            (clk),
+        .rst_n          (rst_eng),
+        .cmd_valid      (gp_pd_valid),
+        .cmd_src_base   (gp_pd_src_base),
+        .cmd_dst_base   (gp_pd_dst_base),
+        .cmd_C          (gp_pd_c),
+        .cmd_H          (gp_pd_h),
+        .cmd_W          (gp_pd_w),
+        .cmd_pad_top    (gp_pd_top),
+        .cmd_pad_bottom (gp_pd_bottom),
+        .cmd_pad_left   (gp_pd_left),
+        .cmd_pad_right  (gp_pd_right),
+        .sram_rd_en     (pd_rd_en),
+        .sram_rd_addr   (pd_rd_addr),
+        .sram_rd_data   (gemm_sram_dout),
+        .sram_wr_en     (pd_wr_en),
+        .sram_wr_addr   (pd_wr_addr),
+        .sram_wr_data   (pd_wr_data),
+        .busy           (),
+        .done           (gp_pd_done)
+    );
+
+
+    resize_nearest_engine #(.SRAM0_AW(16)) u_rz (
+        .clk            (clk),
+        .rst_n          (rst_eng),
+        .cmd_valid      (gp_rz_valid),
+        .cmd_src_base   (gp_rz_src_base),
+        .cmd_dst_base   (gp_rz_dst_base),
+        .cmd_C          (gp_rz_c),
+        .cmd_in_H       (gp_rz_in_h),
+        .cmd_in_W       (gp_rz_in_w),
+        .cmd_out_H      (gp_rz_out_h),
+        .cmd_out_W      (gp_rz_out_w),
+        .sram_rd_en     (rz_rd_en),
+        .sram_rd_addr   (rz_rd_addr),
+        .sram_rd_data   (gemm_sram_dout),
+        .sram_wr_en     (rz_wr_en),
+        .sram_wr_addr   (rz_wr_addr),
+        .sram_wr_data   (rz_wr_data),
+        .busy           (),
+        .done           (gp_rz_done)
+    );
+
+
+    cast_engine #(.SRAM0_AW(16)) u_ca (
+        .clk            (clk),
+        .rst_n          (rst_eng),
+        .cmd_valid      (gp_ca_valid),
+        .cmd_src_base   (gp_ca_src_base),
+        .cmd_dst_base   (gp_ca_dst_base),
+        .cmd_length     (gp_ca_length),
+        .cmd_src_dtype  (gp_ca_src_dtype[7:0]),
+        .cmd_dst_dtype  (gp_ca_dst_dtype[7:0]),
+        .sram_rd_en     (ca_rd_en),
+        .sram_rd_addr   (ca_rd_addr),
+        .sram_rd_data   (gemm_sram_dout),
+        .sram_wr_en     (ca_wr_en),
+        .sram_wr_addr   (ca_wr_addr),
+        .sram_wr_data   (ca_wr_data),
+        .busy           (),
+        .done           (gp_ca_done)
+    );
 
     // =========================================================================
     // Engine stubs: placeholder done signals for engines not yet fully wired

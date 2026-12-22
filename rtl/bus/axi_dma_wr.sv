@@ -97,6 +97,11 @@ module axi_dma_wr
     logic [AXI_ADDR_W-1:0] cur_addr;
     logic [23:0]           bytes_remaining;
     logic [7:0]            burst_len;        // current burst beats - 1
+    // registered AW channel outputs
+    logic                  awvalid_q;
+    logic [7:0]            awlen_q;
+    logic [AXI_ADDR_W-1:0] awaddr_q;
+    logic [3:0]            awid_q;
     logic [7:0]            beat_cnt;         // beats sent in current burst
     logic [3:0]            tag_r;
     logic                  error_r;
@@ -178,7 +183,7 @@ module axi_dma_wr
                     state_nxt = S_SEND_AW;
 
             S_SEND_AW:
-                if (m_axi_awvalid && m_axi_awready)
+                if (awvalid_q && m_axi_awready)
                     state_nxt = S_SEND_WDATA;
 
             S_SEND_WDATA:
@@ -216,6 +221,10 @@ module axi_dma_wr
             cur_addr        <= '0;
             bytes_remaining <= 24'd0;
             burst_len       <= 8'd0;
+            awvalid_q       <= 1'b0;
+            awlen_q         <= 8'd0;
+            awaddr_q        <= '0;
+            awid_q          <= 4'd0;
             beat_cnt        <= 8'd0;
             tag_r           <= 4'd0;
             error_r         <= 1'b0;
@@ -235,13 +244,19 @@ module axi_dma_wr
                 S_CALC_BURSTS: begin
                     if (bytes_remaining != 24'd0) begin
                         burst_len <= capped_beats[7:0] - 8'd1;
+                        // load the AW output registers (presented in S_SEND_AW)
+                        awlen_q   <= capped_beats[7:0] - 8'd1;
+                        awaddr_q  <= cur_addr;
+                        awid_q    <= tag_r;
+                        awvalid_q <= 1'b1;
                         beat_cnt  <= 8'd0;
                     end
                 end
 
                 // ---------------------------------------------------------
                 S_SEND_AW: begin
-                    // AW driven combinationally; nothing to update
+                    if (awvalid_q && m_axi_awready)
+                        awvalid_q <= 1'b0;
                 end
 
                 // ---------------------------------------------------------
@@ -281,12 +296,14 @@ module axi_dma_wr
     // =======================================================================
     //  AXI4 AW channel outputs
     // =======================================================================
-    assign m_axi_awid    = tag_r;
-    assign m_axi_awaddr  = cur_addr;
-    assign m_axi_awlen   = burst_len;
+    // AW channel outputs are registered (loaded in S_CALC_BURSTS, valid in
+    // S_SEND_AW): no internal logic sits on the interconnect's AW inputs.
+    assign m_axi_awid    = awid_q;
+    assign m_axi_awaddr  = awaddr_q;
+    assign m_axi_awlen   = awlen_q;
     assign m_axi_awsize  = axi_size_from_bytes(BYTES_PER_BEAT);
     assign m_axi_awburst = AXI_BURST_INCR;
-    assign m_axi_awvalid = (state == S_SEND_AW);
+    assign m_axi_awvalid = awvalid_q;
 
     // =======================================================================
     //  AXI4 W channel outputs

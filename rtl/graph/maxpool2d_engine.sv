@@ -44,16 +44,34 @@ module maxpool2d_engine
     // =========================================================================
     // FSM states
     // =========================================================================
-    typedef enum logic [2:0] {
-        MP_IDLE      = 3'd0,
-        MP_READ      = 3'd1,
-        MP_SRAM_WAIT = 3'd2,
-        MP_ACCUM     = 3'd3,
-        MP_WRITE     = 3'd4,
-        MP_DONE      = 3'd5
+    typedef enum logic [3:0] {
+        MP_IDLE      = 4'd0,
+        MP_READ      = 4'd1,
+        MP_SRAM_WAIT = 4'd2,
+        MP_ACCUM     = 4'd3,
+        MP_ACCUM2    = 4'd11,  // accumulate the registered value (SRAM output not in the adder)
+        MP_WRITE     = 4'd4,
+        MP_DONE      = 4'd5,
+        MP_SETUP_Y   = 4'd6,   // out_h = (H - kh) / sh + 1, multi-cycle divider
+        MP_SETUP_X   = 4'd7,   // out_w = (W - kw) / sw + 1
+        MP_PIX_INIT  = 4'd8,   // per output pixel: oh*sh, ow*sw (registered)
+        MP_PIX_INIT2 = 4'd9    // per output pixel: row/col offsets (one multiply each)
     } mp_state_t;
 
     mp_state_t r_state, w_state;
+
+    // Output dimensions come from a multi-cycle divider: a fabric '/' was a
+    // 9 ns path at 300 MHz.
+    logic        div_start, div_busy, div_done, div_wait;
+    logic [31:0] div_quotient;
+    logic [15:0] r_div_a, r_div_b;          // setup dividends: H - kh, W - kw
+    logic [15:0] r_oh_sh_q, r_ow_sw_q;      // oh*sh, ow*sw for the current pixel
+    logic [7:0]  r_val_q;                  // SRAM value, registered before the accumulate
+    logic [15:0] r_row_q, r_col_q;          // (oh*sh + ky)*W and ow*sw + kx (registered)
+    logic [15:0] r_c_out_q, r_oh_out_q;      // c * out_channel_stride and oh * out_w (registered)
+    logic [15:0] r_c_base_q;               // c * channel_stride (registered)
+    assign div_start = (r_state == MP_SETUP_Y || r_state == MP_SETUP_X) && !div_busy && !div_wait;
+
 
     // =========================================================================
     // Internal registers - latched command parameters
@@ -67,6 +85,17 @@ module maxpool2d_engine
     logic [7:0]            r_kw;
     logic [7:0]            r_sh;
     logic [7:0]            r_sw;
+
+    div_seq #(.DW(32), .WW(16)) u_div (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .start    (div_start),
+        .dividend ({16'd0, (r_state == MP_SETUP_X) ? r_div_b : r_div_a}),
+        .divisor  ({8'd0, (r_state == MP_SETUP_X) ? r_sw : r_sh}),   // explicit 16 bits
+        .busy     (div_busy),
+        .done     (div_done),
+        .quotient (div_quotient)
+    );
 
     // Precomputed dimensions
     logic [15:0]           r_out_h;
@@ -92,8 +121,16 @@ module maxpool2d_engine
         case (r_state)
             MP_IDLE: begin
                 if (cmd_valid)
-                    w_state = MP_READ;
+                    w_state = MP_SETUP_Y;
             end
+            MP_SETUP_Y: begin
+                if (div_done) w_state = MP_SETUP_X;
+            end
+            MP_SETUP_X: begin
+                if (div_done) w_state = MP_PIX_INIT;
+            end
+            MP_PIX_INIT:  w_state = MP_PIX_INIT2;
+            MP_PIX_INIT2: w_state = MP_READ;
             MP_READ: begin
                 // SRAM read issued this cycle; need 1 wait cycle for registered output
                 w_state = MP_SRAM_WAIT;
@@ -102,9 +139,10 @@ module maxpool2d_engine
                 // SRAM registered output now valid at start of next state
                 w_state = MP_ACCUM;
             end
-            MP_ACCUM: begin
-                // Compare current element, check if kernel traversal complete
-                if (r_ky + 16'd1 >= {8'd0, r_kh} && r_kx + 16'd1 >= {8'd0, r_kw})
+            MP_ACCUM:  w_state = MP_ACCUM2;
+            MP_ACCUM2: begin
+                // r_ky / r_kx were advanced in MP_ACCUM: the kernel is done when ky has reached kh
+                if (r_ky >= {8'd0, r_kh})
                     w_state = MP_WRITE;  // kernel done, go write max
                 else
                     w_state = MP_READ;   // more kernel elements to read
@@ -114,7 +152,7 @@ module maxpool2d_engine
                 if (r_ow + 16'd1 >= r_out_w && r_oh + 16'd1 >= r_out_h && r_c + 16'd1 >= r_C)
                     w_state = MP_DONE;
                 else
-                    w_state = MP_READ;
+                    w_state = MP_PIX_INIT;
             end
             MP_DONE: begin
                 w_state = MP_IDLE;
@@ -128,6 +166,14 @@ module maxpool2d_engine
     // =========================================================================
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            r_oh_sh_q <= 16'd0;
+            r_c_out_q <= 16'd0;
+            r_c_base_q <= 16'd0;
+            r_oh_out_q <= 16'd0;
+            r_ow_sw_q <= 16'd0;
+            r_row_q   <= 16'd0;
+            r_col_q   <= 16'd0;
+            div_wait <= 1'b0;
             r_state             <= MP_IDLE;
             r_src_base          <= 16'h0000;
             r_dst_base          <= 16'h0000;
@@ -174,12 +220,15 @@ module maxpool2d_engine
                         r_sh                <= cmd_sh;
                         r_sw                <= cmd_sw;
 
-                        // Precompute dimensions
-                        r_out_h             <= (cmd_H - {8'd0, cmd_kh}) / {8'd0, cmd_sh} + 16'd1;
-                        r_out_w             <= (cmd_W - {8'd0, cmd_kw}) / {8'd0, cmd_sw} + 16'd1;
+                        // Output dimensions are divided in MP_SETUP_Y / MP_SETUP_X
+                        r_div_a             <= cmd_H - {8'd0, cmd_kh};
+                        r_div_b             <= cmd_W - {8'd0, cmd_kw};
                         r_channel_stride    <= cmd_H * cmd_W;
-                        r_out_channel_stride <= ((cmd_H - {8'd0, cmd_kh}) / {8'd0, cmd_sh} + 16'd1) *
-                                                ((cmd_W - {8'd0, cmd_kw}) / {8'd0, cmd_sw} + 16'd1);
+                        div_wait            <= 1'b0;
+                        // per-command start: derived address offsets start from zero
+                        r_c_base_q <= 16'd0;
+                        r_c_out_q  <= 16'd0;
+                        r_oh_out_q <= 16'd0;
 
                         // Initialize counters
                         r_c  <= 16'h0000;
@@ -193,13 +242,47 @@ module maxpool2d_engine
                     end
                 end
 
+                MP_SETUP_Y: begin
+                    if (div_start)         div_wait <= 1'b1;
+                    else if (div_done) begin
+                        div_wait <= 1'b0;
+                        r_out_h  <= div_quotient[15:0] + 16'd1;
+                    end
+                end
+
+                MP_SETUP_X: begin
+                    if (div_start)         div_wait <= 1'b1;
+                    else if (div_done) begin
+                        div_wait            <= 1'b0;
+                        r_out_w             <= div_quotient[15:0] + 16'd1;
+                        r_out_channel_stride <= r_out_h * (div_quotient[15:0] + 16'd1);
+                    end
+                end
+
+                MP_ACCUM2: begin
+                    // Signed comparison on the registered value: keep the larger one
+                    if ($signed(r_val_q) > r_max)
+                        r_max <= $signed(r_val_q);
+                end
+
+                MP_PIX_INIT: begin
+                    r_oh_sh_q <= r_oh * {8'd0, r_sh};
+                    r_ow_sw_q <= r_ow * {8'd0, r_sw};
+                end
+
+                MP_PIX_INIT2: begin
+                    r_row_q <= (r_oh_sh_q + r_ky) * r_W;
+                    r_col_q <= r_ow_sw_q + r_kx;
+                end
+
                 MP_READ: begin
                     // Issue SRAM read for current kernel element
                     sram_rd_en   <= 1'b1;
+                    // one multiply (c * stride) plus registered row/col offsets
                     sram_rd_addr <= r_src_base[SRAM0_AW-1:0]
-                                  + r_c  * r_channel_stride
-                                  + (r_oh * {8'd0, r_sh} + r_ky) * r_W
-                                  + (r_ow * {8'd0, r_sw} + r_kx);
+                                  + r_c_base_q
+                                  + r_row_q
+                                  + r_col_q;
                 end
 
                 MP_SRAM_WAIT: begin
@@ -208,17 +291,19 @@ module maxpool2d_engine
                 end
 
                 MP_ACCUM: begin
-                    // Signed comparison: keep the larger value
-                    if ($signed(sram_rd_data) > r_max)
-                        r_max <= $signed(sram_rd_data);
+                    // SRAM data is registered here and compared in MP_ACCUM2
+                    r_val_q <= sram_rd_data;
 
                     // Advance kernel position
                     if (r_kx + 16'd1 >= {8'd0, r_kw}) begin
                         r_kx <= 16'h0000;
                         r_ky <= r_ky + 16'd1;
+                        r_row_q <= (r_oh_sh_q + (r_ky + 16'd1)) * r_W;
+                        r_col_q <= r_ow_sw_q;
                         // If ky+1 >= kh, kernel traversal is done -> MP_WRITE (handled in next-state)
                     end else begin
                         r_kx <= r_kx + 16'd1;
+                        r_col_q <= r_ow_sw_q + (r_kx + 16'd1);
                     end
                 end
 
@@ -226,8 +311,8 @@ module maxpool2d_engine
                     // Write max value directly (no division needed)
                     sram_wr_en   <= 1'b1;
                     sram_wr_addr <= r_dst_base[SRAM0_AW-1:0]
-                                  + r_c * r_out_channel_stride
-                                  + r_oh * r_out_w
+                                  + r_c_out_q
+                                  + r_oh_out_q
                                   + r_ow;
                     sram_wr_data <= r_max;
 
@@ -242,9 +327,13 @@ module maxpool2d_engine
                         if (r_oh + 16'd1 >= r_out_h) begin
                             r_oh <= 16'h0000;
                             r_c  <= r_c + 16'd1;
+                            r_c_out_q  <= (r_c + 16'd1) * r_out_channel_stride;   // one multiply, registered
+                            r_c_base_q <= (r_c + 16'd1) * r_channel_stride;
+                            r_oh_out_q <= 16'd0;
                             // If c+1 >= C, all done -> MP_DONE (handled in next-state)
                         end else begin
                             r_oh <= r_oh + 16'd1;
+                            r_oh_out_q <= (r_oh + 16'd1) * r_out_w;              // one multiply, registered
                         end
                     end else begin
                         r_ow <= r_ow + 16'd1;
