@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import os
+import re
 import struct
 import sys
 from collections import OrderedDict
@@ -84,6 +85,72 @@ DDR_GRAPH_IO_BASE   = 0x00400000
 # =========================================================================
 # Instruction encoding
 # =========================================================================
+# =========================================================================
+# TNP-011 (t59): bit-exact INT8 softmax golden (softmax_engine.sv)
+# =========================================================================
+# softmax_engine INT8 path:
+#   pass 1: row max over signed int8 (reduce_max)
+#   pass 2: diff = clamp(int16(x) - int16(max), -128, 127) as int8;
+#           exp = EXP_LUT[uint8(diff)] (Q8.8); sum += exp (16-bit addend);
+#           r_sum_val = sum[15:0]
+#   pass 3: recip = RECIP12[(r_sum_val + 8) >> 4] = round(2^20 / sum)
+#           (12-bit index, 4096 x 16 ROM rtl/ops/recip_lut12.sv);
+#           out = min(127, (exp * recip + 4096) >> 13)   (round to nearest)
+# The golden uses the *actual* RTL ROM tables, parsed from
+# rtl/ops/exp_lut.sv and rtl/ops/recip_lut12.sv at runtime.
+# TNP-011 (t60): finer reciprocal index and rounding replaced the former
+# 8-bit index / >>17 truncation, which amplified small-probability rows.
+def _load_rtl_rom(path, n=256):
+    rom = [0] * n
+    found = 0
+    with open(path) as f:
+        for line in f:
+            m = re.match(r"\s*rom\[\s*(\d+)\s*\]\s*=\s*16'([dh])([0-9A-Fa-f]+)\s*;", line)
+            if not m:
+                continue
+            idx = int(m.group(1))
+            val = int(m.group(3), 16 if m.group(2) == 'h' else 10)
+            if 0 <= idx < n:
+                rom[idx] = val
+                found += 1
+    if found != n:
+        raise RuntimeError("softmax golden: expected %d ROM entries in %s, parsed %d"
+                           % (n, path, found))
+    return rom
+
+
+def _softmax_row_rtl(row, exp_rom, recip_rom):
+    """Bit-exact INT8 softmax of one row (matches softmax_engine.sv)."""
+    x = [int(v) for v in row]
+    L = len(x)
+    if L == 0:
+        return []
+    mx = -128
+    for v in x:
+        if v > mx:
+            mx = v
+    exps = []
+    acc = 0
+    for v in x:
+        d = v - mx
+        if d < -128:
+            d = -128
+        elif d > 127:
+            d = 127
+        e = exp_rom[d & 0xFF]
+        exps.append(e)
+        acc = (acc + e) & 0xFFFFFFFF  # signed 32-bit reduce_sum, exp is >= 0
+    r_sum_val = acc & 0xFFFF
+    idx = ((r_sum_val + 8) >> 4) & 0xFFF
+    recip = recip_rom[idx]
+    out = []
+    for e in exps:
+        prod = (e * recip + 4096) & 0xFFFFFFFF
+        val = prod >> 13
+        out.append(127 if val > 127 else val)
+    return out
+
+
 def encode_instr(opcode, flags=0, dst=0, src0=0, src1=0, src2=0,
                  imm0=0, imm1=0, imm2=0):
     """Encode a 128-bit (16-byte) graph instruction."""
@@ -456,6 +523,8 @@ class GraphCompiler:
                 self._lower_resize_nearest(op, quant_data, current_data, tensor_shapes)
             elif op_type == 'Clip':
                 self._lower_clip(op, quant_data, current_data, tensor_shapes)
+            elif op_type == 'Softmax':
+                self._lower_softmax(op, quant_data, current_data, tensor_shapes)
             else:
                 print(f"WARNING: Unsupported op '{op_type}', skipping")
 
@@ -1188,6 +1257,79 @@ class GraphCompiler:
         # Mark output as live in SRAM
         self.sram_live.add(output_name)
         current_data[output_name] = None  # computed at runtime
+
+    def _softmax_luts(self):
+        """Parse the RTL exp/recip ROM tables once (cached)."""
+        if getattr(self, '_sm_luts', None) is None:
+            here = os.path.dirname(os.path.abspath(__file__))
+            rtl_ops = os.path.normpath(os.path.join(here, '..', '..', 'rtl', 'ops'))
+            self._sm_luts = (
+                _load_rtl_rom(os.path.join(rtl_ops, 'exp_lut.sv')),
+                _load_rtl_rom(os.path.join(rtl_ops, 'recip_lut12.sv'), n=4096),
+            )
+        return self._sm_luts
+
+    def _lower_softmax(self, op, quant_data, current_data, tensor_shapes):
+        """Lower Softmax (axis=-1, INT8) via softmax_engine.
+
+        graph_dispatch GD_EXEC_SOFTMAX drives sm_length = td0.size_bytes and
+        sm_cmd_dtype = td0.dtype, so the source descriptor of every
+        OP_G_SOFTMAX instruction must describe exactly one row
+        (size_bytes = L, dtype = 0).  For [1, L] the input descriptor already
+        is that row; for M > 1 rows one (src, dst) row descriptor pair is
+        created per row (2*M extra TDs)."""
+        input_name = op.input[0]
+        output_name = op.output[0]
+
+        axis = -1
+        for attr in op.attribute:
+            if attr.name == 'axis':
+                axis = attr.i
+
+        in_shape = tuple(tensor_shapes.get(input_name, (1,)))
+        if len(in_shape) == 0:
+            in_shape = (1,)
+        if axis < 0:
+            axis += len(in_shape)
+        if axis != len(in_shape) - 1:
+            raise RuntimeError(
+                "Softmax: only axis=-1 (last dim) supported, got axis=%d shape=%s"
+                % (axis, in_shape))
+        L = int(in_shape[-1])
+        M_rows = int(np.prod(in_shape[:-1])) if len(in_shape) > 1 else 1
+
+        in_id = self.tdesc_id[input_name]
+        if input_name not in self.sram_live:
+            self._emit(encode_instr(OP_G_DMA_LOAD, src0=in_id))
+            self.sram_live.add(input_name)
+        in_sram, in_size = self.sram_allocs[input_name]
+
+        out_size = in_size
+        out_sram = self._alloc_sram(output_name, out_size)
+        tensor_shapes[output_name] = in_shape
+        out_id = self._add_tdesc(output_name, 0, out_sram, out_size,
+                                 list(in_shape), len(in_shape))
+
+        if M_rows == 1:
+            # a [1, L] input descriptor already has size_bytes == L
+            cur = self.tdesc_list[in_id][1]
+            cur_size = struct.unpack_from('<H', cur, 6)[0]
+            if cur_size == L:
+                src_td = in_id
+            else:
+                src_td = self._add_tdesc(input_name + '_row', 0, in_sram, L,
+                                         [1, L])
+            self._emit(encode_instr(OP_G_SOFTMAX, src0=src_td, dst=out_id))
+        else:
+            for r in range(M_rows):
+                src_td = self._add_tdesc("%s_row%d" % (input_name, r), 0,
+                                         in_sram + r * L, L, [1, L])
+                dst_td = self._add_tdesc("%s_row%d" % (output_name, r), 0,
+                                         out_sram + r * L, L, [1, L])
+                self._emit(encode_instr(OP_G_SOFTMAX, src0=src_td, dst=dst_td))
+
+        self.sram_live.add(output_name)
+        current_data[output_name] = None
 
     def _lower_relu(self, op, quant_data, current_data, tensor_shapes):
         """Lower Relu op."""
@@ -2385,6 +2527,29 @@ class GraphCompiler:
 
                 tensors[op.output[0]] = result.flatten().astype(np.int8)
                 tensor_shapes[op.output[0]] = (N, C, out_H, out_W)
+
+            elif op.op_type == 'Softmax':
+                inp = tensors[op.input[0]]
+                in_shape = tuple(tensor_shapes.get(op.input[0], (inp.size,)))
+                axis = -1
+                for attr in op.attribute:
+                    if attr.name == 'axis':
+                        axis = attr.i
+                if axis < 0:
+                    axis += len(in_shape)
+                if axis != len(in_shape) - 1:
+                    raise RuntimeError(
+                        "Softmax golden: only axis=-1 supported, got axis=%d shape=%s"
+                        % (axis, in_shape))
+                exp_rom, recip_rom = self._softmax_luts()
+                inp_nd = inp.reshape(in_shape).astype(np.int8)
+                rows = inp_nd.reshape(-1, in_shape[-1])
+                out = np.zeros_like(rows, dtype=np.int8)
+                for r in range(rows.shape[0]):
+                    out[r] = np.array(_softmax_row_rtl(rows[r], exp_rom, recip_rom),
+                                      dtype=np.int8)
+                tensors[op.output[0]] = out.reshape(-1)
+                tensor_shapes[op.output[0]] = in_shape
 
             elif op.op_type == 'Clip':
                 inp = tensors[op.input[0]]

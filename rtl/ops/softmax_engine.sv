@@ -378,7 +378,9 @@ module softmax_engine (
     logic [15:0]       r_sum_val;  // latched sum (unsigned portion, INT8)
 
     // recip_lut
-    logic [7:0]        recip_addr;
+    logic [7:0]        recip_addr;      // FP16 path: top bits of the FP16 sum
+    logic [11:0]       recip_addr12;   // INT8 path: (Q8.8 sum + 8) >> 4
+    logic [15:0]       recip12_data;   // INT8 reciprocal ROM output
     logic [15:0]       recip_data;
     logic [15:0]       r_recip_val; // latched reciprocal (INT8)
 
@@ -433,10 +435,17 @@ module softmax_engine (
         .sum_valid (rsum_valid)
     );
 
+    // FP16 normalisation keeps the original 256-entry table
     recip_lut u_recip_lut (
         .clk      (clk),
         .addr     (recip_addr),
         .data_out (recip_data)
+    );
+    // INT8 normalisation: 12-bit index into a 4096 x 16 reciprocal ROM
+    recip_lut12 u_recip_lut12 (
+        .clk      (clk),
+        .addr     (recip_addr12),
+        .data_out (recip12_data)
     );
 
     // ----------------------------------------------------------------
@@ -788,7 +797,7 @@ module softmax_engine (
     // ----------------------------------------------------------------
     always_ff @(posedge clk) begin
         if (state == S_P3_RECIP_WAIT && !is_fp16)
-            r_recip_val <= recip_data;
+            r_recip_val <= recip12_data;
     end
 
     // ----------------------------------------------------------------
@@ -991,14 +1000,13 @@ module softmax_engine (
     // ----------------------------------------------------------------
     // Pass 3: normalize
     // ----------------------------------------------------------------
-    // Drive reciprocal LUT with top 8 bits of sum
-    // INT8: top 8 bits of Q8.8 sum
-    // FP16: top 8 bits of FP16 sum (sign + exponent + top 2 mantissa bits)
+    // Reciprocal index
+    // INT8: 12-bit index (Q8.8 sum + 8) >> 4, i.e. the sum in units of 1/16
+    //      with rounding; sum >= 256 so the index is always >= 16
+    // FP16: top 8 bits of the FP16 sum (sign + exponent + top 2 mantissa bits)
     always_comb begin
-        if (is_fp16)
-            recip_addr = r_sum_val_fp16[15:8];
-        else
-            recip_addr = r_sum_val[15:8];
+        recip_addr   = r_sum_val_fp16[15:8];
+        recip_addr12 = r_sum_val[15:4] + (r_sum_val[3] ? 12'd1 : 12'd0);   // (sum + 8) >> 4
     end
 
     // Read scratch values during pass 3
@@ -1006,34 +1014,22 @@ module softmax_engine (
     assign scratch_rd_addr = r_idx;
 
     // ----------------------------------------------------------------
-    // INT8 normalize: out = (exp_val * recip) >> 17, clamp to int8
-    // exp_val is Q8.8, recip is Q0.16, product is Q8.24
-    // >>17 maps [0.0, 1.0] to [0, ~128], clamped to [0, 127]
+    // INT8 normalize: out = round(128 * exp / sum)
+    //   recip = round(2^20 / sum)  (recip_lut12, 12-bit index)
+    //   exp (Q8.8, <= 256) * recip (<= 4096)  < 2^20
+    //   out = min(127, (exp * recip + 2^12) >> 13)   (round to nearest)
+    // The product is registered first (DSP output); the rounded shift and
+    // the clamp happen in the following cycle (S_P3_INT8_WR).
     // ----------------------------------------------------------------
-    logic [31:0] norm_product;
-    logic [14:0] norm_trunc;
-    logic signed [7:0] norm_result;
-
-    // INT8 normalisation product is registered first (DSP output), the
-    // shift and clamp happen in the following cycle (S_P3_INT8_WR)
     logic [31:0] r_norm_product_q;
+    logic [31:0] r_norm_rounded;
     logic [7:0]  norm_result_q;
     always_comb begin
-        norm_product = 32'(scratch_rd_data) * 32'(r_recip_val);
-        norm_trunc = norm_product[31:17];  // >>17 for Q8.24 -> Q0.7
-        // Clamp to [0, 127] since softmax outputs are non-negative
-        if (norm_trunc > 15'd127)
-            norm_result = 8'sd127;
+        r_norm_rounded = (r_norm_product_q + 32'd4096) >> 13;   // (exp*recip + 2^12) / 2^13
+        if (r_norm_rounded > 32'd127)
+            norm_result_q = 8'd127;                              // clamp to [0, 127]
         else
-            norm_result = norm_trunc[7:0];
-    end
-
-    always_comb begin
-        automatic logic [14:0] trunc_q = r_norm_product_q[31:17];
-        if (trunc_q > 15'd127)
-            norm_result_q = 8'sd127;
-        else
-            norm_result_q = trunc_q[7:0];
+            norm_result_q = r_norm_rounded[7:0];
     end
     logic [15:0] r_scr_q;   // scratch value, registered before the multiply
     always_ff @(posedge clk) begin

@@ -229,6 +229,7 @@ module graph_dispatch
         GD_EXEC_EW_RD_A,
         GD_EXEC_EW_RD_B,
         GD_EXEC_EW_COMPUTE,
+        GD_EXEC_EW_SUM,     // saturate the registered 16-bit result
         GD_EXEC_RELU_INIT,
         GD_EXEC_RELU_RD,
         GD_EXEC_RELU_WR,
@@ -271,7 +272,10 @@ module graph_dispatch
     logic        stall_q;                // registered stall condition for the perf counter
 
     // Element-wise op on two int8 bytes with int8 saturation (see the opcodes)
-    function automatic logic [7:0] ew_compute(
+    // Element-wise op, stage 1 (no clamp): the 16-bit result is registered
+    // and clamped in the following cycle (GD_EXEC_EW_SUM), so the adder and
+    // the saturation compare never sit in one combinational path.
+    function automatic logic signed [15:0] ew_compute_op(
         input logic [7:0] op,
         input logic [7:0] a,
         input logic [7:0] b
@@ -287,6 +291,11 @@ module graph_dispatch
             OP_G_EW_MAX: result = (a_ext > b_ext) ? a_ext : b_ext;
             default:     result = a_ext;
         endcase
+        return result;
+    endfunction
+
+    // stage 2: saturate to int8
+    function automatic logic [7:0] ew_clamp(input logic signed [15:0] result);
         if (result > 16'sd127)
             return 8'sd127;
         else if (result < -16'sd128)
@@ -296,6 +305,7 @@ module graph_dispatch
     endfunction
     logic [15:0] ew_count;
     logic [7:0]  ew_val_a;
+    logic signed [15:0] ew_mid_q;       // op result before saturation (stage 1)
     logic [7:0]  ew_result_q;            // computed byte, registered before the SRAM write
     logic [SRAM0_AW-1:0] ew_wr_addr_q;   // its address
     logic        ew_last_q;              // the byte being written is the last of the op
@@ -474,7 +484,8 @@ module graph_dispatch
             GD_EXEC_EW_RD_B:  state_next = GD_EXEC_EW_RD_B2;   // A is valid here, capture it
             GD_EXEC_EW_RD_B2:  state_next = GD_EXEC_EW_COMPUTE;  // B is valid here, capture it
 
-            GD_EXEC_EW_COMPUTE: state_next = GD_EXEC_EW_WRITE;
+            GD_EXEC_EW_COMPUTE: state_next = GD_EXEC_EW_SUM;
+            GD_EXEC_EW_SUM: state_next = GD_EXEC_EW_WRITE;
 
             GD_EXEC_EW_WRITE: begin
                 // ew_idx was incremented in COMPUTE: the flag says whether
@@ -884,6 +895,7 @@ module graph_dispatch
             ew_val_a    <= '0;
             ew_val_b    <= '0;
             ew_result_q  <= '0;
+            ew_mid_q     <= '0;
             ew_wr_addr_q <= '0;
             ew_last_q    <= 1'b0;
             wait_target <= WAIT_NONE;
@@ -1001,7 +1013,7 @@ module graph_dispatch
             end
             // EW cycles
             if (state inside {GD_EXEC_EW_INIT, GD_EXEC_EW_RD_A, GD_EXEC_EW_RD_B,
-                              GD_EXEC_EW_COMPUTE, GD_EXEC_EW_WRITE, GD_EXEC_RELU_INIT, GD_EXEC_RELU_RD,
+                              GD_EXEC_EW_COMPUTE, GD_EXEC_EW_SUM, GD_EXEC_EW_WRITE, GD_EXEC_RELU_INIT, GD_EXEC_RELU_RD,
                               GD_EXEC_RELU_RD2, GD_EXEC_RELU_WR, GD_EXEC_RELU_WRITE})
                 perf_ew_cycles <= perf_ew_cycles + 32'd1;
             // Overlap cycles: DMA and GEMM both in-flight simultaneously
@@ -1223,10 +1235,14 @@ module graph_dispatch
                 end
 
                 GD_EXEC_EW_COMPUTE: begin
-                    ew_result_q  <= ew_compute(r_instr.opcode, ew_val_a, ew_val_b);
+                    ew_mid_q     <= ew_compute_op(r_instr.opcode, ew_val_a, ew_val_b);
                     ew_wr_addr_q <= ew_wr_addr;
                     ew_last_q    <= (ew_idx >= ew_count - 16'd1);
                     ew_idx       <= ew_idx + 16'd1;
+                end
+
+                GD_EXEC_EW_SUM: begin
+                    ew_result_q  <= ew_clamp(ew_mid_q);
                 end
 
                 GD_EXEC_RELU_INIT: begin

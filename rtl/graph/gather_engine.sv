@@ -43,13 +43,16 @@ module gather_engine #(
     // =========================================================================
     // FSM states
     // =========================================================================
-    typedef enum logic [2:0] {
+    typedef enum logic [3:0] {
         GA_IDLE,
-        GA_RD_IDX,
+        GA_RD_IDX,       // issue the index read (registered outputs)
+        GA_RD_IDX_W,      // index read on the SRAM
         GA_LATCH_IDX,
         GA_OOB,          // out-of-bounds check on the registered index
-        GA_COPY_RD,
-        GA_COPY_WR,
+        GA_COPY_RD,       // issue the source read (registered outputs)
+        GA_COPY_RD_W,      // source read on the SRAM
+        GA_COPY_WR,       // issue the write (registered outputs; read data valid here)
+        GA_COPY_WR_W,      // write on the SRAM
         GA_NEXT_IDX,
         GA_DONE
     } ga_state_t;
@@ -97,9 +100,10 @@ module gather_engine #(
             end
 
             GA_RD_IDX: begin
-                // Issue SRAM read for index_array[idx_cnt]
-                state_next = GA_LATCH_IDX;
+                // Issue SRAM read for index_array[idx_cnt] (registered outputs)
+                state_next = GA_RD_IDX_W;
             end
+            GA_RD_IDX_W: state_next = GA_LATCH_IDX;   // data valid next cycle
 
             GA_LATCH_IDX: begin
                 // sram_rd_data now holds the index value; latch it
@@ -114,13 +118,13 @@ module gather_engine #(
                 state_next = GA_COPY_RD;
             end
 
-            GA_COPY_RD: begin
-                // Issue SRAM read for src row byte (or skip if oob)
-                state_next = GA_COPY_WR;
-            end
+            GA_COPY_RD:  state_next = GA_COPY_RD_W;
+            GA_COPY_RD_W: state_next = GA_COPY_WR;   // read data valid next cycle
 
-            GA_COPY_WR: begin
-                // Write byte to dst; check if row complete
+            GA_COPY_WR:  state_next = GA_COPY_WR_W;
+
+            GA_COPY_WR_W: begin
+                // Write landed; check if row complete
                 if (byte_cnt >= r_row_size - 16'd1)
                     state_next = GA_NEXT_IDX;
                 else
@@ -145,43 +149,49 @@ module gather_engine #(
     // =========================================================================
     // Output logic (combinational)
     // =========================================================================
+    // Status (combinational); the SRAM port outputs are registered below so
+    // that no engine logic (index multiply, oob mux) sits on the shared SRAM
+    // port pins
     always_comb begin
-        sram_rd_en   = 1'b0;
-        sram_rd_addr = '0;
-        sram_wr_en   = 1'b0;
-        sram_wr_addr = '0;
-        sram_wr_data = '0;
-        busy         = (state != GA_IDLE);
-        done         = (state == GA_DONE);
+        busy = (state != GA_IDLE);
+        done = (state == GA_DONE);
+    end
 
-        case (state)
-            GA_RD_IDX: begin
-                // Read index_array[idx_cnt] from SRAM
-                sram_rd_en   = 1'b1;
-                sram_rd_addr = r_idx_base[SRAM0_AW-1:0] + idx_cnt[SRAM0_AW-1:0];
-            end
-
-            GA_COPY_RD: begin
-                if (!oob) begin
-                    // Read src_base + index_val * row_size + byte_cnt
-                    sram_rd_en   = 1'b1;
-                    sram_rd_addr = r_src_base[SRAM0_AW-1:0] +
-                                   {{(SRAM0_AW-8){1'b0}}, index_val} * r_row_size[SRAM0_AW-1:0] +
-                                   byte_cnt[SRAM0_AW-1:0];
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_rd_en   <= 1'b0;
+            sram_rd_addr <= '0;
+            sram_wr_en   <= 1'b0;
+            sram_wr_addr <= '0;
+            sram_wr_data <= '0;
+        end else begin
+            // one-cycle pulses: issued in the issue state, on the SRAM in the next
+            sram_rd_en <= 1'b0;
+            sram_wr_en <= 1'b0;
+            case (state)
+                GA_RD_IDX: begin
+                    sram_rd_en   <= 1'b1;
+                    sram_rd_addr <= r_idx_base[SRAM0_AW-1:0] + idx_cnt[SRAM0_AW-1:0];
                 end
-                // If oob, no read needed -- we will write zero
-            end
-
-            GA_COPY_WR: begin
-                sram_wr_en   = 1'b1;
-                sram_wr_addr = r_dst_base[SRAM0_AW-1:0] +
-                               r_dst_off_q +
-                               byte_cnt[SRAM0_AW-1:0];
-                sram_wr_data = oob ? 8'd0 : sram_rd_data;
-            end
-
-            default: ;
-        endcase
+                GA_COPY_RD: begin
+                    if (!oob) begin
+                        sram_rd_en   <= 1'b1;
+                        sram_rd_addr <= r_src_base[SRAM0_AW-1:0] +
+                                       {{(SRAM0_AW-8){1'b0}}, index_val} * r_row_size[SRAM0_AW-1:0] +
+                                       byte_cnt[SRAM0_AW-1:0];
+                    end
+                end
+                GA_COPY_WR: begin
+                    // read data is valid in this cycle
+                    sram_wr_en   <= 1'b1;
+                    sram_wr_addr <= r_dst_base[SRAM0_AW-1:0] +
+                                   r_dst_off_q +
+                                   byte_cnt[SRAM0_AW-1:0];
+                    sram_wr_data <= oob ? 8'd0 : sram_rd_data;
+                end
+                default: ;
+            endcase
+        end
     end
 
     // =========================================================================
@@ -232,8 +242,8 @@ module gather_engine #(
                     // SRAM read issued combinationally; data available next cycle
                 end
 
-                GA_COPY_WR: begin
-                    // Write issued combinationally; advance byte counter
+                GA_COPY_WR_W: begin
+                    // Write landed; advance byte counter
                     byte_cnt <= byte_cnt + 16'd1;
                 end
 

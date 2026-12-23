@@ -1,35 +1,40 @@
-"""Reference fixed-point softmax matching RTL LUT-based implementation."""
+"""Bit-exact reference of the INT8 softmax_engine.sv (RTL exp / reciprocal tables)."""
 import numpy as np
 from .quant import clamp_i8, clamp_i16
 
-# Match RTL exp LUT: exp(x/32) * 256, for signed int8 input
-def make_exp_lut(scale=32.0, output_scale=256):
-    """Generate exp LUT matching RTL exp_lut.sv."""
-    lut = np.zeros(256, dtype=np.uint16)
-    for i in range(256):
-        signed_i = np.array(i, dtype=np.uint8).view(np.int8)  # interpret as signed
-        x = float(signed_i) / scale
-        val = np.exp(x) * output_scale
-        lut[i] = np.clip(int(round(val)), 0, 65535)
-    return lut
+import os
+import re
 
-# Match RTL recip LUT: 65536 / x for uint16 input (use top 8 bits)
-def make_recip_lut():
-    """Generate reciprocal LUT matching RTL recip_lut.sv."""
-    lut = np.zeros(256, dtype=np.uint16)
-    for i in range(256):
-        if i == 0:
-            lut[i] = 65535  # max value for 1/0
-        else:
-            val = 65536.0 / (i * 256.0 / 256.0)  # Simplified: 65536/i but scaled
-            # Actually: input is Q8.8 sum. Top 8 bits = integer part.
-            # recip = 65536 / (i + 0.5) to center the bin
-            val = 65536.0 / max(i, 1)
-            lut[i] = np.clip(int(round(val)), 0, 65535)
-    return lut
+_RTL_OPS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         '..', '..', 'rtl', 'ops'))
 
-EXP_LUT = make_exp_lut()
-RECIP_LUT = make_recip_lut()
+
+def _load_rtl_rom(name, n):
+    """Parse `rom[i] = 16'dN;` lines of an RTL ROM file."""
+    rom = [0] * n
+    found = 0
+    with open(os.path.join(_RTL_OPS, name)) as f:
+        for line in f:
+            m = re.match(r"\s*rom\[\s*(\d+)\s*\]\s*=\s*16'([dh])([0-9A-Fa-f]+)\s*;", line)
+            if not m:
+                continue
+            idx = int(m.group(1))
+            val = int(m.group(3), 16 if m.group(2) == 'h' else 10)
+            if 0 <= idx < n:
+                rom[idx] = val
+                found += 1
+    if found != n:
+        raise RuntimeError("softmax_ref: expected %d ROM entries in %s, parsed %d" % (n, name, found))
+    return rom
+
+
+# TNP-011 (t60): the tables are taken from the RTL so that this reference is
+# bit-exact with softmax_engine.sv (INT8 path).
+#   exp_lut.sv     : rom[i] = round(256 * exp(signed_i / 32))
+#   recip_lut12.sv : rom[i] = round(65536 / max(i, 16)), indexed by
+#                    (Q8.8 sum + 8) >> 4, i.e. recip = round(2^20 / sum)
+EXP_LUT = _load_rtl_rom('exp_lut.sv', 256)
+RECIP_LUT = _load_rtl_rom('recip_lut12.sv', 4096)
 
 def softmax_fixed(scores, causal_mask=None, attn_scale_num=1, attn_scale_shift=3):
     """
@@ -50,40 +55,27 @@ def softmax_fixed(scores, causal_mask=None, attn_scale_num=1, attn_scale_shift=3
     # Pass 1: find max
     max_val = np.max(scores)
 
-    # Pass 2: subtract max, scale, exp, sum
-    exp_vals = np.zeros(T, dtype=np.uint16)
-    exp_sum = np.int32(0)
+    # Pass 2: diff = clamp(int16(x) - int16(max), -128, 127) as int8;
+    #         optional attention scale; exp = EXP_LUT[uint8(diff)]; sum (16-bit)
+    exp_vals = []
+    exp_sum = 0
     for i in range(T):
-        # Subtract max (result in [-255, 0] range but clamped to int8)
-        diff = np.int16(scores[i]) - np.int16(max_val)
-        diff = np.clip(diff, -128, 127)
-        diff_i8 = np.int8(diff)
+        diff = int(np.int16(scores[i]) - np.int16(max_val))
+        diff = max(-128, min(127, diff))
+        if attn_scale_num != 1 or attn_scale_shift != 0:
+            scaled = (diff * attn_scale_num) >> attn_scale_shift
+            diff = max(-128, min(127, int(scaled)))
+        e = int(EXP_LUT[diff & 0xFF])
+        exp_vals.append(e)
+        exp_sum = (exp_sum + e) & 0xFFFFFFFF
+    r_sum_val = exp_sum & 0xFFFF
 
-        # Apply attention scale (multiply and shift)
-        scaled = (np.int16(diff_i8) * np.int16(attn_scale_num)) >> attn_scale_shift
-        scaled = np.clip(scaled, -128, 127)
-
-        # Exp LUT lookup
-        idx = np.uint8(np.int8(scaled))
-        exp_vals[i] = EXP_LUT[idx]
-        exp_sum += np.int32(exp_vals[i])
-
-    # Pass 3: normalize (multiply by 1/sum)
-    # Get reciprocal from LUT using top 8 bits of sum
-    if exp_sum == 0:
-        return np.zeros(T, dtype=np.int8)
-
-    sum_top8 = min(int(exp_sum) >> 8, 255)
-    if sum_top8 == 0:
-        sum_top8 = 1
-    inv_sum = RECIP_LUT[sum_top8]
-
+    # Pass 3: recip = round(2^20 / sum) via the 12-bit index; out = round(128 * exp / sum)
+    idx = ((r_sum_val + 8) >> 4) & 0xFFF
+    inv_sum = int(RECIP_LUT[idx])
     result = np.zeros(T, dtype=np.int8)
     for i in range(T):
-        # prob = (exp_val * inv_sum) >> 16, then scale to int8 range [0..127]
-        # exp_val is Q8.8 (0..65535), inv_sum is Q0.16 (0..65535)
-        # product is Q8.24, shift by 17 to get Q0.7 (~0..127)
-        prob32 = (np.int64(exp_vals[i]) * np.int64(inv_sum)) >> 17
-        result[i] = np.clip(prob32, 0, 127).astype(np.int8)
+        val = (exp_vals[i] * inv_sum + 4096) >> 13
+        result[i] = np.int8(127 if val > 127 else val)
 
     return result

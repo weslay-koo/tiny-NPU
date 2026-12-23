@@ -696,11 +696,17 @@ module top
     logic [15:0] dma_ld_base;
     logic [23:0] dma_ld_len, dma_ld_cnt, dma_ld_beats;
     logic [4:0]  dma_ld_b;
-    wire [23:0]  dma_ld_beat_rem = dma_ld_len - (dma_ld_beats << DMA_BEAT_SHIFT);
-    wire [4:0]   dma_ld_nb       = (dma_ld_beat_rem >= DMA_BYTES_PER_BEAT)
-                                   ? 5'(DMA_BYTES_PER_BEAT) : dma_ld_beat_rem[4:0];
+    // Bytes in the current beat.  The value is registered (at command accept
+    // and at every beat end, for the next beat) so that the beat counter's
+    // subtractor is not in the path to the AXI R-ready pin: rready = beat &&
+    // (b == nb_q - 1), two registers and a compare.
+    function automatic logic [4:0] dma_ld_nb_of(input logic [23:0] len, input logic [23:0] beats);
+        automatic logic [23:0] rem = len - (beats << DMA_BEAT_SHIFT);
+        dma_ld_nb_of = (rem >= DMA_BYTES_PER_BEAT) ? 5'(DMA_BYTES_PER_BEAT) : rem[4:0];
+    endfunction
+    logic [4:0]  dma_ld_nb_q;
     wire         dma_ld_beat     = dma_ld_active && dma_rd_data_valid && !rd_to_loader;
-    wire         dma_ld_last_b   = (dma_ld_b == dma_ld_nb - 5'd1);
+    wire         dma_ld_last_b   = (dma_ld_b == dma_ld_nb_q - 5'd1);
     wire        dma_ld_wr_req  = dma_ld_beat;
     wire [15:0] dma_ld_wr_addr = dma_ld_base + 16'(dma_ld_cnt[15:0]);
     wire [7:0]  dma_ld_wr_data = dma_rd_data[dma_ld_b * 8 +: 8];
@@ -726,6 +732,7 @@ module top
             dma_ld_cnt    <= '0;
             dma_ld_beats  <= '0;
             dma_ld_b      <= '0;
+            dma_ld_nb_q   <= dma_ld_nb_of({8'b0, dma_ld_cmd_len}, 24'd0);   // new length, not the old register
         end else if (dma_ld_beat) begin
             // One SRAM byte per cycle.  The write of the last byte is
             // requested in the handshake cycle and commits at the next clock
@@ -734,6 +741,7 @@ module top
             if (dma_ld_last_b) begin
                 dma_ld_b     <= '0;
                 dma_ld_beats <= dma_ld_beats + 24'd1;
+                dma_ld_nb_q  <= dma_ld_nb_of(dma_ld_len, dma_ld_beats + 24'd1);   // next beat's byte count
                 if (dma_rd_data_last)
                     dma_ld_active <= 1'b0;
             end else begin
@@ -922,44 +930,36 @@ module top
     // dispatcher runs one op at a time, GEMM and DMA never overlap, and the
     // debug port is closed in graph mode; the priority only decides who wins
     // if that rule is ever violated.
-    // One-hot selects keep the priority order (sm > re > me > ga > sl > ct >
-    // ap > mp > pd > rz > ca) but turn the 11-deep ternary chain into an
-    // AND-OR structure: the data path is now two logic levels for every engine.
-    wire sel_sm = sm_rd_en | sm_wr_en;
-    wire sel_re = (re_rd_en | re_wr_en) & ~sel_sm;
-    wire sel_me = (me_rd_en | me_wr_en) & ~(sel_sm | sel_re);
-    wire sel_ga = (ga_rd_en | ga_wr_en) & ~(sel_sm | sel_re | sel_me);
-    wire sel_sl = (sl_rd_en | sl_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga);
-    wire sel_ct = (ct_rd_en | ct_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl);
-    wire sel_ap = (ap_rd_en | ap_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl | sel_ct);
-    wire sel_mp = (mp_rd_en | mp_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl | sel_ct | sel_ap);
-    wire sel_pd = (pd_rd_en | pd_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl | sel_ct | sel_ap | sel_mp);
-    wire sel_rz = (rz_rd_en | rz_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl | sel_ct | sel_ap | sel_mp | sel_pd);
-    wire sel_ca = (ca_rd_en | ca_wr_en) & ~(sel_sm | sel_re | sel_me | sel_ga | sel_sl | sel_ct | sel_ap | sel_mp | sel_pd | sel_rz);
-    wire        eng_rd_en   = (sel_sm & sm_rd_en) | (sel_re & re_rd_en) | (sel_me & me_rd_en) | (sel_ga & ga_rd_en) |
-                              (sel_sl & sl_rd_en) | (sel_ct & ct_rd_en) | (sel_ap & ap_rd_en) | (sel_mp & mp_rd_en) |
-                              (sel_pd & pd_rd_en) | (sel_rz & rz_rd_en) | (sel_ca & ca_rd_en);
-    wire [15:0] eng_rd_addr = ({16{sel_sm & sm_rd_en}} & sm_rd_addr) | ({16{sel_re & re_rd_en}} & re_rd_addr) |
-                              ({16{sel_me & me_rd_en}} & me_rd_addr) | ({16{sel_ga & ga_rd_en}} & ga_rd_addr) |
-                              ({16{sel_sl & sl_rd_en}} & sl_rd_addr) | ({16{sel_ct & ct_rd_en}} & ct_rd_addr) |
-                              ({16{sel_ap & ap_rd_en}} & ap_rd_addr) | ({16{sel_mp & mp_rd_en}} & mp_rd_addr) |
-                              ({16{sel_pd & pd_rd_en}} & pd_rd_addr) | ({16{sel_rz & rz_rd_en}} & rz_rd_addr) |
-                              ({16{sel_ca & ca_rd_en}} & ca_rd_addr);
-    wire        eng_wr_en   = (sel_sm & sm_wr_en) | (sel_re & re_wr_en) | (sel_me & me_wr_en) | (sel_ga & ga_wr_en) |
-                              (sel_sl & sl_wr_en) | (sel_ct & ct_wr_en) | (sel_ap & ap_wr_en) | (sel_mp & mp_wr_en) |
-                              (sel_pd & pd_wr_en) | (sel_rz & rz_wr_en) | (sel_ca & ca_wr_en);
-    wire [15:0] eng_wr_addr = ({16{sel_sm & sm_wr_en}} & sm_wr_addr) | ({16{sel_re & re_wr_en}} & re_wr_addr) |
-                              ({16{sel_me & me_wr_en}} & me_wr_addr) | ({16{sel_ga & ga_wr_en}} & ga_wr_addr) |
-                              ({16{sel_sl & sl_wr_en}} & sl_wr_addr) | ({16{sel_ct & ct_wr_en}} & ct_wr_addr) |
-                              ({16{sel_ap & ap_wr_en}} & ap_wr_addr) | ({16{sel_mp & mp_wr_en}} & mp_wr_addr) |
-                              ({16{sel_pd & pd_wr_en}} & pd_wr_addr) | ({16{sel_rz & rz_wr_en}} & rz_wr_addr) |
-                              ({16{sel_ca & ca_wr_en}} & ca_wr_addr);
-    wire [7:0]  eng_wr_data = ({8{sel_sm & sm_wr_en}} & sm_wr_data) | ({8{sel_re & re_wr_en}} & re_wr_data) |
-                              ({8{sel_me & me_wr_en}} & me_wr_data) | ({8{sel_ga & ga_wr_en}} & ga_wr_data) |
-                              ({8{sel_sl & sl_wr_en}} & sl_wr_data) | ({8{sel_ct & ct_wr_en}} & ct_wr_data) |
-                              ({8{sel_ap & ap_wr_en}} & ap_wr_data) | ({8{sel_mp & mp_wr_en}} & mp_wr_data) |
-                              ({8{sel_pd & pd_wr_en}} & pd_wr_data) | ({8{sel_rz & rz_wr_en}} & rz_wr_data) |
-                              ({8{sel_ca & ca_wr_en}} & ca_wr_data);
+    // The eleven engines are mutually exclusive (the serial dispatcher runs
+    // one op at a time), so their ports are simply OR-ed: per engine an
+    // AND with its own enable plus one OR tree.  No select chain is needed
+    // between engines; this keeps the engine registers two or three logic
+    // levels from the shared SRAM pins.  Priority against the element-wise
+    // op, GEMM, the DMA bridge and the debug port is kept below.
+    wire        eng_rd_en   = sm_rd_en | re_rd_en | me_rd_en | ga_rd_en | sl_rd_en | ct_rd_en |
+                              ap_rd_en | mp_rd_en | pd_rd_en | rz_rd_en | ca_rd_en;
+    wire [15:0] eng_rd_addr = ({16{sm_rd_en}} & sm_rd_addr) | ({16{re_rd_en}} & re_rd_addr) |
+                              ({16{me_rd_en}} & me_rd_addr) | ({16{ga_rd_en}} & ga_rd_addr) |
+                              ({16{sl_rd_en}} & sl_rd_addr) | ({16{ct_rd_en}} & ct_rd_addr) |
+                              ({16{ap_rd_en}} & ap_rd_addr) | ({16{mp_rd_en}} & mp_rd_addr) |
+                              ({16{pd_rd_en}} & pd_rd_addr) | ({16{rz_rd_en}} & rz_rd_addr) |
+                              ({16{ca_rd_en}} & ca_rd_addr);
+    wire        eng_wr_en   = sm_wr_en | re_wr_en | me_wr_en | ga_wr_en | sl_wr_en | ct_wr_en |
+                              ap_wr_en | mp_wr_en | pd_wr_en | rz_wr_en | ca_wr_en;
+    wire [15:0] eng_wr_addr = ({16{sm_wr_en}} & sm_wr_addr) | ({16{re_wr_en}} & re_wr_addr) |
+                              ({16{me_wr_en}} & me_wr_addr) | ({16{ga_wr_en}} & ga_wr_addr) |
+                              ({16{sl_wr_en}} & sl_wr_addr) | ({16{ct_wr_en}} & ct_wr_addr) |
+                              ({16{ap_wr_en}} & ap_wr_addr) | ({16{mp_wr_en}} & mp_wr_addr) |
+                              ({16{pd_wr_en}} & pd_wr_addr) | ({16{rz_wr_en}} & rz_wr_addr) |
+                              ({16{ca_wr_en}} & ca_wr_addr);
+    wire [7:0]  eng_wr_data = ({8{sm_wr_en}} & sm_wr_data) | ({8{re_wr_en}} & re_wr_data) |
+                              ({8{me_wr_en}} & me_wr_data) | ({8{ga_wr_en}} & ga_wr_data) |
+                              ({8{sl_wr_en}} & sl_wr_data) | ({8{ct_wr_en}} & ct_wr_data) |
+                              ({8{ap_wr_en}} & ap_wr_data) | ({8{mp_wr_en}} & mp_wr_data) |
+                              ({8{pd_wr_en}} & pd_wr_data) | ({8{rz_wr_en}} & rz_wr_data) |
+                              ({8{ca_wr_en}} & ca_wr_data);
+    // The debug port must only be used while STATUS.busy is clear and no
+    // engine is accessing the SRAM.
     assign dbg_ok = ~gm_busy & ~dma_ld_active & (dma_st_state == DD_IDLE) & ~graph_mode & ~eng_wr_en & ~eng_rd_en;
     wire        gemm_sram_rd_en   = gp_ew_rd_en | gm_rd_en | eng_rd_en | dma_st_rd_en_q | gemm_dbg_rd;
     wire [15:0] gemm_sram_rd_addr = gp_ew_rd_en     ? gp_ew_rd_addr
