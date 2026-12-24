@@ -525,6 +525,8 @@ class GraphCompiler:
                 self._lower_clip(op, quant_data, current_data, tensor_shapes)
             elif op_type == 'Softmax':
                 self._lower_softmax(op, quant_data, current_data, tensor_shapes)
+            elif op_type == 'Cast':
+                self._lower_cast(op, quant_data, current_data, tensor_shapes)
             else:
                 print(f"WARNING: Unsupported op '{op_type}', skipping")
 
@@ -1327,6 +1329,46 @@ class GraphCompiler:
                 dst_td = self._add_tdesc("%s_row%d" % (output_name, r), 0,
                                          out_sram + r * L, L, [1, L])
                 self._emit(encode_instr(OP_G_SOFTMAX, src0=src_td, dst=dst_td))
+
+        self.sram_live.add(output_name)
+        current_data[output_name] = None
+
+    def _lower_cast(self, op, quant_data, current_data, tensor_shapes):
+        """Lower Cast op as INT8 -> INT8 byte passthrough (TNP-012 / t68).
+
+        rtl/graph/cast_engine.sv (Phase 4) only implements a byte copy
+        (CE_READ -> CE_SRAM_WAIT -> CE_WRITE, sram_wr_data <= sram_rd_data);
+        INT8<->FP16/INT32 conversion is not implemented in RTL yet.  The
+        compiler therefore accepts the ONNX `to` attribute but treats Cast as
+        an INT8 identity: input/output TDs both carry dtype=0 (INT8) and
+        size_bytes = element count (GD_EXEC_CAST uses ca_cmd_length =
+        td0.size_bytes, ca_cmd_src_dtype = td0.dtype, ca_cmd_dst_dtype =
+        td2.dtype), and the golden is a byte copy."""
+        input_name = op.input[0]
+        output_name = op.output[0]
+
+        to_dtype = None
+        for attr in op.attribute:
+            if attr.name == 'to':
+                to_dtype = int(attr.i)
+        self._cast_to = getattr(self, '_cast_to', []) + [to_dtype]
+
+        in_shape = tuple(tensor_shapes.get(input_name, (1,)))
+        in_id = self.tdesc_id[input_name]
+        in_sram, in_size = self.sram_allocs[input_name]
+
+        if input_name not in self.sram_live:
+            self._emit(encode_instr(OP_G_DMA_LOAD, src0=in_id))
+            self.sram_live.add(input_name)
+
+        out_size = in_size
+        out_sram = self._alloc_sram(output_name, out_size)
+        tensor_shapes[output_name] = in_shape
+        out_id = self._add_tdesc(output_name, 0, out_sram, out_size,
+                                 list(in_shape), len(in_shape))
+
+        # CAST: src0=input, dst=output (INT8 -> INT8 passthrough in RTL)
+        self._emit(encode_instr(OP_G_CAST, src0=in_id, dst=out_id))
 
         self.sram_live.add(output_name)
         current_data[output_name] = None
@@ -2551,6 +2593,15 @@ class GraphCompiler:
                 tensors[op.output[0]] = out.reshape(-1)
                 tensor_shapes[op.output[0]] = in_shape
 
+            elif op.op_type == 'Cast':
+                # cast_engine.sv is INT8 -> INT8 byte passthrough; the ONNX
+                # `to` attribute is accepted but no conversion is done (the
+                # whole compiler works in the quantized INT8 domain).
+                inp = tensors[op.input[0]]
+                in_shape = tuple(tensor_shapes.get(op.input[0], (inp.size,)))
+                tensors[op.output[0]] = np.asarray(inp, dtype=np.int8).reshape(-1).copy()
+                tensor_shapes[op.output[0]] = in_shape
+
             elif op.op_type == 'Clip':
                 inp = tensors[op.input[0]]
                 clip_min = -128
@@ -2615,6 +2666,11 @@ class GraphCompiler:
         }
         if self.tiling_info is not None:
             manifest['tiling'] = self.tiling_info
+        if getattr(self, '_cast_to', None):
+            manifest['cast_semantics'] = ('INT8->INT8 passthrough '
+                                          '(cast_engine.sv Phase 4; ONNX `to` '
+                                          'accepted, no real dtype conversion)')
+            manifest['cast_to'] = self._cast_to
         manifest_path = os.path.join(outdir, 'manifest.json')
         with open(manifest_path, 'w') as f:
             json.dump(manifest, f, indent=2)
