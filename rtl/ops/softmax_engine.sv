@@ -77,6 +77,8 @@ module softmax_engine (
         S_P2_EXP_S1,        // FP16: stage 1 of x - max (alignment)
         S_P2_EXP_IDX,       // FP16: stage 2a of x - max
         S_P2_EXP_IDX2,      // FP16: stage 2b of x - max, register the difference
+        S_P2_EXP_SC1,       // FP16 (scale != 1.0): multiply stage 1 of diff * scale
+        S_P2_EXP_SC2,       // FP16 (scale != 1.0): multiply stage 2, register the scaled difference
         S_P2_EXP_LUT,       // FP16: drive the exp LUT address from the registered difference
         S_P2_EXP_ADD,       // FP16: exp value valid, latch it
         S_P2_EXP_ADD2,      // FP16: stage 1 of the sum from the latched exp value
@@ -189,7 +191,6 @@ module softmax_engine (
         logic [9:0] final_mant;
         logic [3:0] lzc;
         logic sticky;
-        integer i;
         fp16_add_stage2a = '0;
         fp16_add_stage2a.special = 1'b1;
         fp16_add_stage2a.result  = s1.result;
@@ -204,13 +205,26 @@ module softmax_engine (
             sum_mant[0] = sum_mant[0] | sticky;
             res_exp = res_exp + 7'sd1;
         end else begin
-            lzc = 4'd0;
-            if (!sum_mant[13]) begin
-                for (i = 13; i >= 0; i = i - 1) begin
-                    if (!sum_mant[i] && (lzc == (4'd13 - i[3:0])))
-                        lzc = lzc + 4'd1;
-                end
-            end
+            // leading-zero count of sum_mant[13:0] as an explicit priority
+            // encoder (bit 14 is 0 here and sum_mant != 0): the same result in
+            // every simulator and in synthesis
+            casez (sum_mant[13:0])
+                14'b1?????????????: lzc = 4'd0;
+                14'b01????????????: lzc = 4'd1;
+                14'b001???????????: lzc = 4'd2;
+                14'b0001??????????: lzc = 4'd3;
+                14'b00001?????????: lzc = 4'd4;
+                14'b000001????????: lzc = 4'd5;
+                14'b0000001???????: lzc = 4'd6;
+                14'b00000001??????: lzc = 4'd7;
+                14'b000000001?????: lzc = 4'd8;
+                14'b0000000001????: lzc = 4'd9;
+                14'b00000000001???: lzc = 4'd10;
+                14'b000000000001??: lzc = 4'd11;
+                14'b0000000000001?: lzc = 4'd12;
+                14'b00000000000001: lzc = 4'd13;
+                default:           lzc = 4'd14;   // not reached (sum_mant != 0)
+            endcase
             if (lzc > 0) begin
                 if (res_exp - {3'b000, lzc} < 7'sd1) begin
                     if (res_exp > 7'sd1) begin
@@ -342,6 +356,33 @@ module softmax_engine (
     // Multi-row (INT8): row counter and per-row base offsets (running adds)
     logic [15:0] r_rows, r_row, r_row_src_off_q, r_row_dst_off_q;
     logic [15:0] r_row_limit;        // causal limit of the current row (base + row)
+    // ----------------------------------------------------------------
+    // Attention scale for the FP16 path: the Q8.8 scale factor is converted
+    // to FP16 when the command is latched (truncating, no rounding):
+    //   x = scale (256 = 1.0), k = floor(log2 x), exp_field = k + 7,
+    //   mantissa = (k <= 10) ? (x << (10-k)) : (x >> (k-10)), low 10 bits
+    // e.g. 256 -> 0x3C00, 128 -> 0x3800, 64 -> 0x3400, 512 -> 0x4000,
+    //      192 -> 0x3A00.
+    // ----------------------------------------------------------------
+    logic [15:0] r_scale_fp16;       // scale as FP16 (command latched)
+    logic        r_scale_identity;   // scale == 1.0: exp LUT index is the plain difference
+    function automatic logic [15:0] q88_to_fp16(input logic [15:0] x_in);
+        automatic logic [15:0] x = (x_in == 16'd0) ? 16'd256 : x_in;
+        automatic logic [3:0]  k = 0;                 // floor(log2 x)
+        automatic logic [15:0] v = x;
+        automatic logic [9:0]  mant;
+        for (int i = 15; i >= 0; i--) begin
+            if (k == 0 && v[i]) k = 4'(i);
+        end
+        if (k <= 4'd10)
+            mant = 10'((x << (4'd10 - k)) & 16'h03FF);
+        else
+            mant = 10'((x >> (k - 4'd10)) & 16'h03FF);
+        q88_to_fp16 = {1'b0, (5'(k) + 5'd7), mant};
+    endfunction
+    // FP16 scale multiply pipeline (only when scale != 1.0): diff * r_scale_fp16
+    fp16_mul_s1_t r_sc_s1;
+    logic [15:0]  r_fp16_scaled_q;
     // INT8 pass 2: masked flag and the (x - max) difference registered before the scale multiply
     logic        r_masked_q;
     logic signed [7:0] r_d_q;
@@ -387,7 +428,8 @@ module softmax_engine (
     logic [15:0]       r_sum_val;  // latched sum (unsigned portion, INT8)
 
     // recip_lut
-    logic [7:0]        recip_addr;      // FP16 path: top bits of the FP16 sum
+    logic [9:0]        recip_addr_fp16; // FP16 path: mantissa field of the FP16 sum
+    logic [15:0]       recip_fp16_data; // recip_fp16_lut output: 1 / (1 + M/1024)
     logic [11:0]       recip_addr12;   // INT8 path: (Q8.8 sum + 8) >> 4
     logic [15:0]       recip12_data;   // INT8 reciprocal ROM output
     logic [15:0]       recip_data;
@@ -444,11 +486,12 @@ module softmax_engine (
         .sum_valid (rsum_valid)
     );
 
-    // FP16 normalisation keeps the original 256-entry table
-    recip_lut u_recip_lut (
+    // FP16 normalisation: reciprocal of the sum's mantissa (1024 x 16 ROM);
+    // the exponent is rescaled in S_P3_RECIP_WAIT so that the result is 1 / S
+    recip_fp16_lut u_recip_fp16_lut (
         .clk      (clk),
-        .addr     (recip_addr),
-        .data_out (recip_data)
+        .addr     (recip_addr_fp16),
+        .data_out (recip_fp16_data)
     );
     // INT8 normalisation: 12-bit index into a 4096 x 16 reciprocal ROM
     recip_lut12 u_recip_lut12 (
@@ -534,7 +577,9 @@ module softmax_engine (
             S_P2_EXP_I8: state_nxt = S_P2_FEED;
             S_P2_EXP_S1: state_nxt = S_P2_EXP_IDX;
             S_P2_EXP_IDX: state_nxt = S_P2_EXP_IDX2;
-            S_P2_EXP_IDX2: state_nxt = S_P2_EXP_LUT;
+            S_P2_EXP_IDX2: state_nxt = r_scale_identity ? S_P2_EXP_LUT : S_P2_EXP_SC1;
+            S_P2_EXP_SC1: state_nxt = S_P2_EXP_SC2;
+            S_P2_EXP_SC2: state_nxt = S_P2_EXP_LUT;
             S_P2_EXP_LUT: state_nxt = S_P2_EXP_ADD;
             S_P2_EXP_ADD: state_nxt = S_P2_EXP_ADD2;
             S_P2_EXP_ADD2: state_nxt = S_P2_FEED;
@@ -595,10 +640,14 @@ module softmax_engine (
             S_P3_NORM_S2: state_nxt = S_P3_NORM_S3;
             S_P3_NORM_S3: state_nxt = S_P3_WRITE_HI;
             S_P3_WRITE_HI: begin
-                if (r_idx == r_length - 16'd1)
-                    state_nxt = S_DONE;
-                else
+                if (r_idx == r_length - 16'd1) begin
+                    if (r_row + 16'd1 < r_rows)
+                        state_nxt = S_ROW_INIT;   // more rows to go
+                    else
+                        state_nxt = S_DONE;
+                end else begin
                     state_nxt = S_P3_READ;
+                end
             end
 
             S_DONE:    state_nxt = S_IDLE;
@@ -620,26 +669,33 @@ module softmax_engine (
             r_dtype         <= '0;
             r_rows          <= 16'd1;
             r_row           <= 16'd0;
+            r_scale_fp16    <= 16'h3C00;
+            r_scale_identity <= 1'b1;
             r_row_src_off_q <= 16'd0;
             r_row_dst_off_q <= 16'd0;
         end else if (state == S_IDLE && cmd_valid) begin
-            r_length        <= length;
+            // length is in elements, except for a single-row FP16 command whose
+            // descriptor size is in bytes (2 bytes per element)
+            r_length        <= (cmd_dtype == 2'd1 && rows <= 16'd1) ? {1'b0, length[15:1]} : length;
             r_src_base      <= src_base;
             r_dst_base      <= dst_base;
             r_scale_factor  <= (scale_factor == 16'd0) ? 16'd256 : scale_factor;   // 0 means 1.0
+            r_scale_fp16    <= q88_to_fp16(scale_factor);
+            r_scale_identity <= ((scale_factor == 16'd0) || (scale_factor == 16'd256));
             r_causal_mask_en<= causal_mask_en;
             r_causal_limit  <= causal_limit;
             r_dtype         <= cmd_dtype;
-            // rows: 0 or 1 means one row; FP16 supports one row only
-            r_rows          <= (cmd_dtype == 2'd0 && rows > 16'd1) ? rows : 16'd1;
+            // rows: 0 or 1 means one row (both dtypes)
+            r_rows          <= (rows > 16'd1) ? rows : 16'd1;
             r_row           <= 16'd0;
             r_row_src_off_q <= 16'd0;
             r_row_dst_off_q <= 16'd0;
         end else if (state == S_ROW_INIT) begin
             // next row: bases advance by one row length, index restarts
             r_row           <= r_row + 16'd1;
-            r_row_src_off_q <= r_row_src_off_q + r_length;
-            r_row_dst_off_q <= r_row_dst_off_q + r_length;
+            // FP16 elements are 2 bytes: one row is 2 * length bytes
+            r_row_src_off_q <= r_row_src_off_q + (is_fp16 ? {r_length[14:0], 1'b0} : r_length);
+            r_row_dst_off_q <= r_row_dst_off_q + (is_fp16 ? {r_length[14:0], 1'b0} : r_length);
         end
     end
     assign r_row_limit = r_causal_limit + r_row;
@@ -698,8 +754,8 @@ module softmax_engine (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)
             r_max_val_fp16 <= 16'hFC00;
-        else if (state == S_IDLE && cmd_valid)
-            r_max_val_fp16 <= 16'hFC00;  // reset to -inf at start
+        else if ((state == S_IDLE && cmd_valid) || state == S_ROW_INIT)
+            r_max_val_fp16 <= 16'hFC00;  // reset to -inf at the start of every row
         else if (is_fp16 && state == S_P1_FEED)
             r_fp16_p1_q <= fp16_assembled;      // SRAM bytes registered first
         else if (is_fp16 && state == S_P1_FEED2) begin
@@ -744,75 +800,29 @@ module softmax_engine (
     // Actually, simplest practical approach: we use the recip_lut output as-is
     // for INT8, and for FP16 we convert the 16-bit Q0.16 recip value to FP16
     // by finding the MSB and building the float.
-    // ----------------------------------------------------------------
-    function automatic logic [15:0] q016_to_fp16(input logic [15:0] val);
-        // Convert unsigned Q0.16 fixed-point to FP16
-        // Q0.16 means the value = val / 65536.0, range [0, 1)
-        // Special case: val=0 -> +0.0
-        logic [15:0] result;
-        logic [4:0]  msb_pos;
-        logic [4:0]  fp16_exp;
-        logic [9:0]  fp16_mant;
-        integer i;
 
-        if (val == 16'h0000) begin
-            result = 16'h0000;
-            return result;
-        end
-
-        // Find MSB position (highest set bit, 0..15)
-        msb_pos = 5'd0;
-        for (i = 15; i >= 0; i = i - 1) begin
-            if (val[i]) begin
-                msb_pos = i[4:0];
-                break;
-            end
-        end
-
-        // The true value is val * 2^(-16)
-        // If MSB is at position msb_pos, then val = 1.frac * 2^msb_pos
-        // So true value = 1.frac * 2^(msb_pos - 16)
-        // FP16 exponent = (msb_pos - 16) + 15 = msb_pos - 1
-        // Since msb_pos is 0..15, fp16_exp ranges from -1 to 14
-        // For msb_pos == 0: exponent = -1 -> underflow to zero (denormal)
-        if (msb_pos == 5'd0) begin
-            // Value = 1 * 2^(-16), too small for FP16 normals -> flush to zero
-            result = 16'h0000;
-            return result;
-        end
-
-        fp16_exp = msb_pos - 5'd1; // biased exponent (bias=15, unbiased = msb_pos-16, biased = msb_pos-16+15 = msb_pos-1)
-
-        // Extract mantissa: remove implicit 1, left-align into 10 bits
-        // The bits below msb_pos form the fraction
-        case (msb_pos)
-            5'd1:  fp16_mant = {val[0],    9'h000};
-            5'd2:  fp16_mant = {val[1:0],  8'h00};
-            5'd3:  fp16_mant = {val[2:0],  7'h00};
-            5'd4:  fp16_mant = {val[3:0],  6'h00};
-            5'd5:  fp16_mant = {val[4:0],  5'h00};
-            5'd6:  fp16_mant = {val[5:0],  4'h0};
-            5'd7:  fp16_mant = {val[6:0],  3'h0};
-            5'd8:  fp16_mant = {val[7:0],  2'h0};
-            5'd9:  fp16_mant = {val[8:0],  1'h0};
-            5'd10: fp16_mant = val[9:0];
-            5'd11: fp16_mant = val[10:1];
-            5'd12: fp16_mant = val[11:2];
-            5'd13: fp16_mant = val[12:3];
-            5'd14: fp16_mant = val[13:4];
-            5'd15: fp16_mant = val[14:5];
-            default: fp16_mant = 10'h000;
-        endcase
-
-        result = {1'b0, fp16_exp, fp16_mant}; // always positive
-        return result;
-    endfunction
-
+    // 1 / S with S = (1 + M/1024) * 2^(Es - 15) (positive normal FP16):
+    //   T = recip_fp16_lut[M] = (1 + t/1024) * 2^(Et - 15)
+    //   1 / S = T * 2^(15 - Es) = (1 + t/1024) * 2^(Et + 15 - Es - 15)
+    //   -> {0, ne = Et + 15 - Es, t}
+    // Boundary cases produce 0 (zero / denormal / infinite sum, or an
+    // exponent that cannot be represented); ne >= 31 saturates to +inf.
+    logic [4:0]  recip_es, recip_et;
+    logic signed [5:0] recip_ne;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)
             r_recip_val_fp16 <= 16'h0000;
-        else if (state == S_P3_RECIP_WAIT && is_fp16)
-            r_recip_val_fp16 <= q016_to_fp16(recip_data);
+        else if (state == S_P3_RECIP_WAIT && is_fp16) begin
+            recip_es = r_sum_val_fp16[14:10];
+            recip_et = recip_fp16_data[14:10];
+            recip_ne = $signed({1'b0, recip_et}) + 6'sd15 - $signed({1'b0, recip_es});
+            if (recip_es == 5'd0 || recip_es == 5'd31 || recip_ne <= 6'sd0)
+                r_recip_val_fp16 <= 16'h0000;
+            else if (recip_ne >= 6'sd31)
+                r_recip_val_fp16 <= 16'h7C00;
+            else
+                r_recip_val_fp16 <= {1'b0, recip_ne[4:0], recip_fp16_data[9:0]};
+        end
     end
 
     // ----------------------------------------------------------------
@@ -896,24 +906,24 @@ module softmax_engine (
                 S_P1_READ: begin
                     sram_rd_en <= 1'b1;
                     if (is_fp16)
-                        sram_rd_addr <= r_src_base + {r_idx[14:0], 1'b0};       // idx*2 (low byte)
+                        sram_rd_addr <= r_src_base + r_row_src_off_q + {r_idx[14:0], 1'b0};   // idx*2 (low byte)
                     else
                         sram_rd_addr <= r_src_base + r_row_src_off_q + r_idx;
                 end
                 S_P1_READ_HI: begin
                     sram_rd_en   <= 1'b1;
-                    sram_rd_addr <= r_src_base + {r_idx[14:0], 1'b0} + 16'd1;  // idx*2+1 (high byte)
+                    sram_rd_addr <= r_src_base + r_row_src_off_q + {r_idx[14:0], 1'b0} + 16'd1;  // idx*2+1 (high byte)
                 end
                 S_P2_READ: begin
                     sram_rd_en <= 1'b1;
                     if (is_fp16)
-                        sram_rd_addr <= r_src_base + {r_idx[14:0], 1'b0};
+                        sram_rd_addr <= r_src_base + r_row_src_off_q + {r_idx[14:0], 1'b0};
                     else
                         sram_rd_addr <= r_src_base + r_row_src_off_q + r_idx;
                 end
                 S_P2_READ_HI: begin
                     sram_rd_en   <= 1'b1;
-                    sram_rd_addr <= r_src_base + {r_idx[14:0], 1'b0} + 16'd1;
+                    sram_rd_addr <= r_src_base + r_row_src_off_q + {r_idx[14:0], 1'b0} + 16'd1;
                 end
                 default: ;
             endcase
@@ -964,6 +974,7 @@ module softmax_engine (
     //         scale = 256 gives scaled == d exactly (legacy behaviour)
     logic signed [31:0] scaled_product;
     logic signed [7:0]  exp_d;        // stage 1 result: clamp(x - max)
+
     always_comb begin
         scaled_diff = 16'(signed'(masked_input)) - 16'(signed'(r_max_val));
         if (scaled_diff < -16'sd128)
@@ -991,6 +1002,8 @@ module softmax_engine (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             r_exp_in_q   <= '0;
+            r_sc_s1      <= '0;
+            r_fp16_scaled_q <= 16'h0000;
             r_masked_q   <= 1'b0;
             r_d_q        <= 8'sd0;
             r_s1_sub     <= '0;
@@ -1006,6 +1019,10 @@ module softmax_engine (
             end
             if (!is_fp16 && state == S_P2_EXP_SC)
                 r_exp_in_q <= exp_input;                        // scaled difference (one multiply per cycle)
+            if (is_fp16 && state == S_P2_EXP_SC1)
+                r_sc_s1 <= fp16_mul_stage1(r_fp16_diff_q, r_scale_fp16);   // diff * scale, stage 1
+            if (is_fp16 && state == S_P2_EXP_SC2)
+                r_fp16_scaled_q <= fp16_mul_stage2(r_sc_s1);                // diff * scale, stage 2
             if (is_fp16 && state == S_P2_EXP_S1)
                 r_s1_sub <= fp16_add_stage1(r_fp16_in_q, r_max_val_fp16 ^ 16'h8000);   // x - max
             if (is_fp16 && state == S_P2_EXP_IDX)
@@ -1028,7 +1045,8 @@ module softmax_engine (
     end
 
     // Drive FP16 exp LUT address: upper 8 bits of the registered difference
-    assign exp_fp16_addr = (is_fp16 && state == S_P2_EXP_LUT) ? r_fp16_diff_q[15:8] : 8'd0;
+    assign exp_fp16_addr = (is_fp16 && state == S_P2_EXP_LUT) ?
+                          (r_scale_identity ? r_fp16_diff_q[15:8] : r_fp16_scaled_q[15:8]) : 8'd0;
 
     // reduce_sum control (INT8 only)
     assign rsum_start     = (!is_fp16 && state == S_P1_WAIT && rmax_valid);
@@ -1057,9 +1075,9 @@ module softmax_engine (
     // Reciprocal index
     // INT8: 12-bit index (Q8.8 sum + 8) >> 4, i.e. the sum in units of 1/16
     //      with rounding; sum >= 256 so the index is always >= 16
-    // FP16: top 8 bits of the FP16 sum (sign + exponent + top 2 mantissa bits)
+    // FP16: 10-bit mantissa field of the FP16 sum into recip_fp16_lut
     always_comb begin
-        recip_addr   = r_sum_val_fp16[15:8];
+        recip_addr_fp16 = r_sum_val_fp16[9:0];                                   // mantissa of the FP16 sum
         recip_addr12 = r_sum_val[15:4] + (r_sum_val[3] ? 12'd1 : 12'd0);   // (sum + 8) >> 4
     end
 
@@ -1137,12 +1155,12 @@ module softmax_engine (
             end else if (is_fp16 && state == S_P3_NORM_S2) begin
                 // FP16: low byte from the registered normalised value
                 sram_wr_en   <= 1'b1;
-                sram_wr_addr <= r_dst_base + {r_idx[14:0], 1'b0};       // idx*2
+                sram_wr_addr <= r_dst_base + r_row_dst_off_q + {r_idx[14:0], 1'b0};   // idx*2
                 sram_wr_data <= r_fp16_norm_out[7:0];
             end else if (is_fp16 && state == S_P3_NORM_S3) begin
                 // FP16: high byte
                 sram_wr_en   <= 1'b1;
-                sram_wr_addr <= r_dst_base + {r_idx[14:0], 1'b0} + 16'd1; // idx*2+1
+                sram_wr_addr <= r_dst_base + r_row_dst_off_q + {r_idx[14:0], 1'b0} + 16'd1;  // idx*2+1
                 sram_wr_data <= r_fp16_norm_out[15:8];
             end
         end

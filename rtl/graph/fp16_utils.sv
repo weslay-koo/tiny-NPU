@@ -153,15 +153,27 @@ package fp16_utils_pkg;
             res_exp = res_exp + 7'sd1;
         end else begin
             // Count leading zeros in sum_mant[13:0] and shift left
-            lzc = 4'd0;
-            if      (!sum_mant[13]) begin
-                // Need to find leading 1
-                lzc = 4'd0;
-                for (i = 13; i >= 0; i = i - 1) begin
-                    if (!sum_mant[i] && (lzc == (4'd13 - i[3:0])))
-                        lzc = lzc + 4'd1;
-                end
-            end
+            // Leading-zero count of sum_mant[13:0] as an explicit priority
+            // encoder (bit 14 is 0 here and sum_mant != 0).  A loop with
+            // `4'd13 - i[3:0]` evaluated differently in xsim / v++ synthesis
+            // and in Vivado synthesis; the encoder is identical everywhere.
+            casez (sum_mant[13:0])
+                14'b1?????????????: lzc = 4'd0;
+                14'b01????????????: lzc = 4'd1;
+                14'b001???????????: lzc = 4'd2;
+                14'b0001??????????: lzc = 4'd3;
+                14'b00001?????????: lzc = 4'd4;
+                14'b000001????????: lzc = 4'd5;
+                14'b0000001???????: lzc = 4'd6;
+                14'b00000001??????: lzc = 4'd7;
+                14'b000000001?????: lzc = 4'd8;
+                14'b0000000001????: lzc = 4'd9;
+                14'b00000000001???: lzc = 4'd10;
+                14'b000000000001??: lzc = 4'd11;
+                14'b0000000000001?: lzc = 4'd12;
+                14'b00000000000001: lzc = 4'd13;
+                default:           lzc = 4'd14;   // not reached (sum_mant != 0)
+            endcase
 
             // Limit shift so exponent doesn't go below 1
             if (lzc > 0) begin

@@ -317,7 +317,7 @@ A 3-pass fixed-point softmax:
 
 1. **Pass 1 - Max**: Find the maximum value across the row (for numerical stability)
 2. **Pass 2 - Exp + Sum**: Compute `exp(x - max)` using a 256-entry LUT, accumulate the sum
-3. **Pass 3 - Normalize**: Multiply each exp value by `1/sum` using a reciprocal LUT (4096-entry 12-bit index ROM, round-to-nearest)
+3. **Pass 3 - Normalize**: Multiply each exp value by `1/sum` using a reciprocal LUT (INT8: 4096-entry 12-bit index ROM, round-to-nearest; FP16: 1024-entry `recip_fp16_lut` indexed by the sum mantissa `sum[9:0]` = `fp16(1/(1+M/1024))`, rescaled by `2^(15-Es)` with an exponent adjustment so that the reciprocal is `1/S`)
 
 **Attention extensions (INT8)** — instruction encoding in `SOFTMAX Fields (Graph Mode)`:
 
@@ -325,7 +325,15 @@ A 3-pass fixed-point softmax:
 - **Causal mask**: with `causal_mask_en`, row `r` keeps positions `0 .. causal_limit + r`. Masked positions take `-128` in the max pass, have `exp = 0` exactly (not summed) and output 0.
 - **Native multi-row**: one command processes `rows` rows (row stride = row length, causal limit +1 per row, per-row max/sum/scratch reuse, `done` only after the last row; 5 cycles fixed overhead per row). Row length is `td0.shape1` when `rows > 1`.
 - `scale_factor = 256`, causal off, `rows <= 1` is bit-identical to the legacy engine.
-- The FP16 path does not support the scale or `rows > 1` (legacy FP16 behaviour is unchanged).
+
+**Attention extensions (FP16)** — the same instruction fields apply to `dtype = 1` tensors:
+
+- **Q8.8 scale**: `scale_factor` is converted to FP16 once at command latch (`q88_to_fp16`: `x = (scale == 0) ? 256 : scale`, `k = floor(log2 x)`, `exp = k + 7`, mantissa truncated to 10 bits; e.g. 256→`0x3C00`, 128→`0x3800`, 64→`0x3400`, 512→`0x4000`, 192→`0x3A00`). `scale = 256` (or 0) is the identity path: the exp LUT index is the plain FP16 difference `diff[15:8]`, **26 cycles per element**. For `scale != 256` the difference is multiplied by the FP16 scale (`fp16_mul`) before the LUT index `scaled[15:8]`, **28 cycles per element** (2 extra pipeline states). The per-row fixed overhead is ~3 cycles; the FP16 normalisation adds no cycles.
+- **Causal mask**: row `r` keeps positions `0 .. causal_limit + r`; masked inputs are `-inf` in the max pass, their diff stays `-inf` (also after the positive scale multiply), `EXP_LUT[0xFC] = 0x0000` and the output is exactly `0x0000`.
+- **Native multi-row**: `rows > 1` works for FP16 too; one row is `2 * L` bytes, so the row stride is `2 * L` bytes (row length `L = td0.shape1`), with per-row max reset, causal limit `+1` per row, scratch reuse, `done` only after the last row. For a single row (`rows <= 1`) the command length is `size_bytes / 2` elements (FP16 descriptors carry the byte size).
+- **Normalisation (TNP-015 fix)**: the FP16 reciprocal is `1/S` for a positive normal sum `S = (1+M/1024)*2^(Es-15)`: `T = recip_fp16_lut[M]` (1024 entries), `ne = Et + 15 - Es`, `recip = {0, ne, T[9:0]}` (0 for `Es == 0/31` or `ne <= 0`, `+inf` for `ne >= 31`), and `out = fp16_mul(exp, recip)`. Row sums are therefore ≈ 1 (within FP16 rounding; e.g. 0.9988–1.0005 on the test vectors, 0.25 for a uniform 4-element row). **This intentionally changes the FP16 output relative to the pre-TNP-015 RTL**: the old path used `recip_lut[sum[15:8]]` (`round(65536/i)` as Q0.16), which did not compute `1/sum` (e.g. a uniform `[1,1,1,1]` row produced ≈0.0147 per element); the old FP16 golden/assertions are obsolete.
+- The FP16 two-stage adder's leading-zero count is an explicit priority encoder (TNP-015), so RTL simulation and synthesis agree for every input (the earlier loop-based count was tool-dependent).
+- The ONNX compiler currently emits INT8 only; FP16 attention is exercised through hand-assembled graph programs (`gen_fp16_attention_graph.py`, `out/graph037`, `out/graph038`) with the independent golden (`builds/npu/out/tnp015_fp16_softmax_ref.py`).
 
 Supports an optional **causal mask** flag that masks out future positions for autoregressive attention.
 
@@ -715,7 +723,7 @@ INT8 semantics:
 - Pass 3 (normalize): unchanged — `recip = RECIP12[(sum + 8) >> 4]`, `out = min(127, (exp * recip + 4096) >> 13)`; masked positions output 0.
 - Multi-row (`rows > 1`): the engine walks rows internally with `src_base + r * length` / `dst_base + r * length`, per-row causal limit `causal_limit + r`, per-row max/sum/scratch reuse, and only the last row raises `done`. For `rows <= 1` the legacy single-row behaviour applies (`sm_length = td0.size_bytes`).
 - `scale_factor = 256`, `causal_mask_en = 0`, `rows <= 1` is bit-identical to the legacy engine.
-- FP16 path: `scale_factor` is not applied and `rows > 1` is not supported (rows forced to 1); legacy FP16 behaviour is unchanged.
+- FP16 path (`dtype = 1`): the same fields apply. `scale_factor` is applied through `q88_to_fp16` (`256`/0 is the identity path, 26 cycles/element; other values add a `fp16_mul` of the difference, 28 cycles/element, ~3 cycles fixed per row); `rows > 1` uses the row stride `2 * L` bytes (row length `L = td0.shape1`), a single row uses `length = size_bytes / 2` elements; causal-masked positions output exactly `0x0000`; normalisation is the true reciprocal `1/S` via the 1024-entry `recip_fp16_lut[sum[9:0]]` plus exponent adjustment (row sums ≈ 1). The pre-TNP-015 FP16 output was not normalised and is intentionally changed. The ONNX compiler only generates INT8 programs; FP16 attention is validated with graph programs (`out/graph037`, `out/graph038`) and an independent golden.
 
 Attention usage (compiler side): softmax outputs are Q0.7 probabilities; a `Gemm` whose A operand comes from a softmax requantizes with `shift = 7` (`imm0 = 0x0701`). The ONNX compiler maps the `attn_scale` / `causal` / `causal_base` attributes on a standard `Softmax` node onto the fields above.
 
