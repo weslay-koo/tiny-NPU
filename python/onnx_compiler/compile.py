@@ -1346,19 +1346,24 @@ class GraphCompiler:
             scale_q88 = clamp(round(attn_scale*256), 1, 65535); imm0 = 0 when
             the attribute is absent (hardware default 256).
           * causal (int, default 0) -> flags bit4 GFLAG_CAUSAL_MASK (0x10).
+          * causal_base (int, default 0) -> imm1[15:0]: causal limit base;
+            TNP-014 (t74) boundary coverage.  Row r of a causal softmax keeps
+            positions 0 .. causal_base + r.  imm1 = 0 when causal is off or
+            the attribute is absent (byte-identical to the old encoding).
 
         rows == 1: the source descriptor must be exactly one row
-        (size_bytes = L, dtype = 0) as before; imm1 = imm2 = 0.
+        (size_bytes = L, dtype = 0) as before; imm2 = 0.
         rows > 1: a single OP_G_SOFTMAX over the whole [rows, L] tensor:
-        src0 = input TD (size rows*L), dst = output TD, imm1 = 0 (causal
-        limit base), imm2 = rows; the dispatcher uses shape1 = L as the row
-        length and walks all rows internally (t69 RTL)."""
+        src0 = input TD (size rows*L), dst = output TD, imm1 = causal limit
+        base, imm2 = rows; the dispatcher uses shape1 = L as the row length
+        and walks all rows internally (t69 RTL)."""
         input_name = op.input[0]
         output_name = op.output[0]
 
         axis = -1
         attn_scale = None
         causal = 0
+        causal_base = 0
         for attr in op.attribute:
             if attr.name == 'axis':
                 axis = attr.i
@@ -1366,6 +1371,8 @@ class GraphCompiler:
                 attn_scale = float(attr.f)
             elif attr.name == 'causal':
                 causal = int(attr.i)
+            elif attr.name == 'causal_base':
+                causal_base = int(attr.i)
 
         in_shape = tuple(tensor_shapes.get(input_name, (1,)))
         if len(in_shape) == 0:
@@ -1387,6 +1394,8 @@ class GraphCompiler:
             scale_q88 = max(1, min(65535, scale_q88))
             imm0 = scale_q88
         flags = GFLAG_CAUSAL_MASK if causal else 0
+        # TNP-014 (t74): causal_limit base (imm1); 0 when causal is off
+        imm1 = (causal_base & 0xFFFF) if causal else 0
 
         in_id = self.tdesc_id[input_name]
         if input_name not in self.sram_live:
@@ -1410,11 +1419,12 @@ class GraphCompiler:
                 src_td = self._add_tdesc(input_name + '_row', 0, in_sram, L,
                                          [1, L])
             self._emit(encode_instr(OP_G_SOFTMAX, src0=src_td, dst=out_id,
-                                    flags=flags, imm0=imm0, imm1=0, imm2=0))
+                                    flags=flags, imm0=imm0, imm1=imm1,
+                                    imm2=0))
         else:
             # multi-row: one instruction for the whole [rows, L] tensor
             self._emit(encode_instr(OP_G_SOFTMAX, src0=in_id, dst=out_id,
-                                    flags=flags, imm0=imm0, imm1=0,
+                                    flags=flags, imm0=imm0, imm1=imm1,
                                     imm2=M_rows))
 
         # softmax outputs are Q0.7 probabilities -> downstream Gemm uses shift=7
@@ -2687,6 +2697,7 @@ class GraphCompiler:
                 axis = -1
                 attn_scale = None
                 causal = 0
+                causal_base = 0
                 for attr in op.attribute:
                     if attr.name == 'axis':
                         axis = attr.i
@@ -2694,6 +2705,8 @@ class GraphCompiler:
                         attn_scale = float(attr.f)
                     elif attr.name == 'causal':
                         causal = int(attr.i)
+                    elif attr.name == 'causal_base':
+                        causal_base = int(attr.i)
                 if axis < 0:
                     axis += len(in_shape)
                 if axis != len(in_shape) - 1:
@@ -2710,8 +2723,9 @@ class GraphCompiler:
                 rows = inp_nd.reshape(-1, in_shape[-1])
                 out = np.zeros_like(rows, dtype=np.int8)
                 for r in range(rows.shape[0]):
-                    # causal: row r only sees positions 0..r (limit base = imm1 = 0)
-                    causal_limit = r if causal else None
+                    # causal: row r sees positions 0 .. causal_base + r
+                    # (causal_base = imm1, default 0)
+                    causal_limit = (causal_base + r) if causal else None
                     out[r] = np.array(_softmax_row_rtl(rows[r], exp_rom, recip_rom,
                                                        scale_q88=scale_q88,
                                                        causal_limit=causal_limit),

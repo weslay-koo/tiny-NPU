@@ -317,7 +317,15 @@ A 3-pass fixed-point softmax:
 
 1. **Pass 1 - Max**: Find the maximum value across the row (for numerical stability)
 2. **Pass 2 - Exp + Sum**: Compute `exp(x - max)` using a 256-entry LUT, accumulate the sum
-3. **Pass 3 - Normalize**: Multiply each exp value by `1/sum` using a reciprocal LUT
+3. **Pass 3 - Normalize**: Multiply each exp value by `1/sum` using a reciprocal LUT (4096-entry 12-bit index ROM, round-to-nearest)
+
+**Attention extensions (INT8)** — instruction encoding in `SOFTMAX Fields (Graph Mode)`:
+
+- **Q8.8 scale**: the clamped difference is scaled before the exp LUT: `scaled = clamp((d * scale_factor) >>> 8, -128, 127)`. This adds one pipeline state (`S_P2_EXP_SC`), so the INT8 cost is 14 cycles per element (13 before).
+- **Causal mask**: with `causal_mask_en`, row `r` keeps positions `0 .. causal_limit + r`. Masked positions take `-128` in the max pass, have `exp = 0` exactly (not summed) and output 0.
+- **Native multi-row**: one command processes `rows` rows (row stride = row length, causal limit +1 per row, per-row max/sum/scratch reuse, `done` only after the last row; 5 cycles fixed overhead per row). Row length is `td0.shape1` when `rows > 1`.
+- `scale_factor = 256`, causal off, `rows <= 1` is bit-identical to the legacy engine.
+- The FP16 path does not support the scale or `rows > 1` (legacy FP16 behaviour is unchanged).
 
 Supports an optional **causal mask** flag that masks out future positions for autoregressive attention.
 
@@ -666,7 +674,7 @@ Graph Mode uses a separate 128-bit instruction format optimized for tensor opera
 | 0x31 | `OP_G_EW_MUL` | Inline | Element-wise multiply (Q7 fixed-point) |
 | 0x32 | `OP_G_EW_SUB` | Inline | Element-wise subtract with saturation |
 | 0x38 | `OP_G_RELU` | Inline | ReLU activation (in-place capable) |
-| 0x40 | `OP_G_SOFTMAX` | Softmax | Softmax via the softmax engine |
+| 0x40 | `OP_G_SOFTMAX` | Softmax | Softmax via the softmax engine (attention extensions: Q8.8 scale / causal mask / multi-row; see **SOFTMAX Fields (Graph Mode)**) |
 | 0x50 | `OP_G_REDUCE_SUM` | Reduce | Sum reduction along axis |
 | 0x51 | `OP_G_REDUCE_MAX` | Reduce | Max reduction along axis |
 | 0x52 | `OP_G_REDUCE_MEAN` | Reduce | Mean reduction along axis |
@@ -681,7 +689,7 @@ Graph Mode uses a separate 128-bit instruction format optimized for tensor opera
 | 0x71 | `OP_G_MAXPOOL2D` | MaxPool | 2D max pooling with sliding window |
 | 0x72 | `OP_G_RESIZE_NEAREST` | Resize | Nearest-neighbor upsampling |
 | 0x78 | `OP_G_PREFETCH` | DMA | Best-effort DMA prefetch hint |
-| 0x7A | `OP_G_CAST` | Cast | INT8 <-> FP16 dtype conversion |
+| 0x7A | `OP_G_CAST` | Cast | INT8 -> INT8 byte passthrough (dtype conversion is not implemented in RTL yet; the ONNX compiler treats `Cast` as an INT8 identity) |
 
 ### GEMM Flags (Graph Mode)
 
@@ -689,6 +697,27 @@ Graph Mode uses a separate 128-bit instruction format optimized for tensor opera
 |-----|------|-------------|
 | 0 | `TRANSPOSE_B` | Weight stored as [N,K], transpose during multiply |
 | 2 | `REQUANT` | Apply requantization: imm0 encodes scale (low byte) and shift (high byte) |
+
+### SOFTMAX Fields (Graph Mode)
+
+`OP_G_SOFTMAX` takes `src0` = input tensor descriptor and `dst` = output tensor descriptor. Attention extensions live in the instruction flags/immediates; legacy programs have all of them zero and behave exactly as before.
+
+| Field | Name | Description |
+|-------|------|-------------|
+| `flags[4]` | `causal_mask_en` | Enable causal masking (0x10) |
+| `imm0[15:0]` | `scale_factor` | Attention scale in Q8.8 (256 = 1.0); 0 is treated as 256 |
+| `imm1[15:0]` | `causal_limit` | Causal limit base: row `r` keeps positions `0 .. causal_limit + r` |
+| `imm2[15:0]` | `rows` | Number of rows; 0 or 1 = 1 row. For `rows > 1` the row length is `sm_length = td0.shape1` and the source/destination descriptors describe the whole `[rows, L]` tensor |
+
+INT8 semantics:
+- Pass 1 (max): masked positions participate as `-128` (the running max starts at `-128`).
+- Pass 2 (exp + sum): `d = clamp(int16(x) - int16(max), -128, 127)`; unmasked positions use `scaled = clamp((int32(signed(d)) * unsigned(scale_factor)) >>> 8, -128, 127)` (arithmetic shift) as the exp LUT index. Masked positions get `exp = 0` exactly (not an LUT lookup), write 0 to scratch and are **not** added to the sum.
+- Pass 3 (normalize): unchanged — `recip = RECIP12[(sum + 8) >> 4]`, `out = min(127, (exp * recip + 4096) >> 13)`; masked positions output 0.
+- Multi-row (`rows > 1`): the engine walks rows internally with `src_base + r * length` / `dst_base + r * length`, per-row causal limit `causal_limit + r`, per-row max/sum/scratch reuse, and only the last row raises `done`. For `rows <= 1` the legacy single-row behaviour applies (`sm_length = td0.size_bytes`).
+- `scale_factor = 256`, `causal_mask_en = 0`, `rows <= 1` is bit-identical to the legacy engine.
+- FP16 path: `scale_factor` is not applied and `rows > 1` is not supported (rows forced to 1); legacy FP16 behaviour is unchanged.
+
+Attention usage (compiler side): softmax outputs are Q0.7 probabilities; a `Gemm` whose A operand comes from a softmax requantizes with `shift = 7` (`imm0 = 0x0701`). The ONNX compiler maps the `attn_scale` / `causal` / `causal_base` attributes on a standard `Softmax` node onto the fields above.
 
 # Graph Mode Execution
 
