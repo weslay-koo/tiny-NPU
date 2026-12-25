@@ -58,6 +58,12 @@ module graph_dispatch
     output logic [15:0]             sm_dst_base,
     output logic [15:0]             sm_length,
     output logic [7:0]              sm_cmd_dtype,
+    // attention fields (TNP-013): scale in Q8.8 (256 = 1.0), causal mask
+    // enable, causal limit base (per-row limit = base + row), rows
+    output logic [15:0]             sm_scale_factor,
+    output logic                    sm_causal_mask_en,
+    output logic [15:0]             sm_causal_limit,
+    output logic [15:0]             sm_rows,
     input  wire                     sm_done,
 
     // Reduce engine command
@@ -569,6 +575,10 @@ module graph_dispatch
         sm_dst_base   = '0;
         sm_length     = '0;
         sm_cmd_dtype  = '0;
+        sm_scale_factor  = '0;
+        sm_causal_mask_en = 1'b0;
+        sm_causal_limit  = '0;
+        sm_rows          = '0;
         re_cmd_valid      = 1'b0;
         re_cmd_opcode     = '0;
         re_cmd_src_base   = '0;
@@ -723,8 +733,17 @@ module graph_dispatch
                 sm_cmd_valid = 1'b1;
                 sm_src_base  = r_td0.sram_addr;
                 sm_dst_base  = r_td2.sram_addr;
-                sm_length    = r_td0.size_bytes;
                 sm_cmd_dtype = r_td0.dtype;
+                // instruction fields: flags[4] = causal mask enable, imm0 = scale
+                // (Q8.8, 0 means 256), imm1 = causal limit base, imm2 = rows
+                // (0 or 1 means one row).  With rows > 1 the descriptor shape
+                // is [rows, L] and the row length is shape1; otherwise the row
+                // length is the descriptor size (legacy single-row programs).
+                sm_scale_factor  = (r_instr.imm0 == 16'd0) ? 16'd256 : r_instr.imm0;
+                sm_causal_mask_en = r_instr.flags[4];
+                sm_causal_limit  = r_instr.imm1[15:0];
+                sm_rows          = (r_instr.imm2[15:0] == 16'd0) ? 16'd1 : r_instr.imm2[15:0];
+                sm_length        = (sm_rows > 16'd1) ? r_td0.shape1 : r_td0.size_bytes;
             end
 
             GD_EXEC_REDUCE: begin

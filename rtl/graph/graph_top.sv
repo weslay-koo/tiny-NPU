@@ -55,6 +55,10 @@ module graph_top
     output logic [15:0]             sm_dst_base,
     output logic [15:0]             sm_length,
     output logic [7:0]              sm_cmd_dtype,
+    output logic [15:0]             sm_scale_factor,
+    output logic                    sm_causal_mask_en,
+    output logic [15:0]             sm_causal_limit,
+    output logic [15:0]             sm_rows,
     input  wire                     sm_done,
 
     // Reduce engine command
@@ -299,6 +303,10 @@ module graph_top
         .sm_dst_base   (sm_dst_base),
         .sm_length     (sm_length),
         .sm_cmd_dtype  (sm_cmd_dtype),
+        .sm_scale_factor (sm_scale_factor),
+        .sm_causal_mask_en (sm_causal_mask_en),
+        .sm_causal_limit (sm_causal_limit),
+        .sm_rows       (sm_rows),
         .sm_done       (sm_done),
         // Reduce
         .re_cmd_valid      (re_cmd_valid),

@@ -1308,6 +1308,8 @@ module top
     // graph_top
     logic gp_sm_valid, gp_re_valid, gp_me_valid, gp_ga_valid, gp_sl_valid, gp_ct_valid;
     logic [15:0] gp_sm_src_base, gp_sm_dst_base, gp_sm_length;
+    logic [15:0] gp_sm_scale_factor, gp_sm_causal_limit, gp_sm_rows;
+    logic        gp_sm_causal_mask_en;
     logic [7:0]  gp_sm_dtype;
     logic [7:0]  gp_re_opcode;
     logic [15:0] gp_re_src_base, gp_re_dst_base, gp_re_reduce_dim, gp_re_outer_count;
@@ -1408,6 +1410,10 @@ module top
         .sm_dst_base    (gp_sm_dst_base),
         .sm_length      (gp_sm_length),
         .sm_cmd_dtype   (gp_sm_dtype),
+        .sm_scale_factor (gp_sm_scale_factor),
+        .sm_causal_mask_en (gp_sm_causal_mask_en),
+        .sm_causal_limit (gp_sm_causal_limit),
+        .sm_rows         (gp_sm_rows),
         .sm_done        (gp_sm_done),
         .re_cmd_valid   (gp_re_valid),
         .re_cmd_opcode  (gp_re_opcode),
@@ -1544,9 +1550,10 @@ module top
         .length          (gp_sm_length),
         .src_base        (gp_sm_src_base),
         .dst_base        (gp_sm_dst_base),
-        .scale_factor    (16'd256),
-        .causal_mask_en  (1'b0),
-        .causal_limit    (16'd0),
+        .scale_factor    (gp_sm_scale_factor),
+        .causal_mask_en  (gp_sm_causal_mask_en),
+        .causal_limit    (gp_sm_causal_limit),
+        .rows            (gp_sm_rows),
         .cmd_dtype       (gp_sm_dtype[1:0]),
         .sram_rd_en      (sm_rd_en),
         .sram_rd_addr    (sm_rd_addr),

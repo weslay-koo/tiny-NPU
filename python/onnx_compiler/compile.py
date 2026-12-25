@@ -78,6 +78,8 @@ GFLAG_TRANSPOSE_B = 0x01
 GFLAG_BIAS_EN     = 0x02
 GFLAG_REQUANT     = 0x04
 GFLAG_RELU        = 0x08
+# TNP-013 (t70): attention extensions of OP_G_SOFTMAX
+GFLAG_CAUSAL_MASK = 0x10
 
 DDR_GRAPH_DATA_BASE = 0x00300000
 DDR_GRAPH_IO_BASE   = 0x00400000
@@ -119,24 +121,48 @@ def _load_rtl_rom(path, n=256):
     return rom
 
 
-def _softmax_row_rtl(row, exp_rom, recip_rom):
-    """Bit-exact INT8 softmax of one row (matches softmax_engine.sv)."""
+def _softmax_row_rtl(row, exp_rom, recip_rom, scale_q88=256, causal_limit=None):
+    """Bit-exact INT8 softmax of one row (matches softmax_engine.sv).
+
+    TNP-013 (t70) attention extensions (must match t69 RTL bit-for-bit):
+      * causal_limit: None -> no mask.  Otherwise index > causal_limit is
+        masked: it contributes -128 to the pass-1 max (the max starts at
+        -128, so masked positions simply cannot win), gets exp = 0 in pass-2
+        and is NOT added to the sum, and outputs 0 in pass-3.
+      * scale_q88: Q8.8 attention scale (default 256 = 1.0).  For unmasked
+        positions the clamp'd difference d is scaled:
+        scaled = clamp((d * scale_q88) >> 8, -128, 127)  (arithmetic shift),
+        then exp = EXP_LUT[uint8(scaled)].
+    With scale_q88 == 256 and causal_limit is None this is identical to the
+    original (t60) golden.
+    """
     x = [int(v) for v in row]
     L = len(x)
     if L == 0:
         return []
     mx = -128
-    for v in x:
+    for i, v in enumerate(x):
+        if causal_limit is not None and i > causal_limit:
+            continue                      # masked: counted as -128
         if v > mx:
             mx = v
     exps = []
     acc = 0
-    for v in x:
+    for i, v in enumerate(x):
+        if causal_limit is not None and i > causal_limit:
+            exps.append(0)                # masked: exp = 0, not in sum
+            continue
         d = v - mx
         if d < -128:
             d = -128
         elif d > 127:
             d = 127
+        if scale_q88 != 256:
+            d = (d * scale_q88) >> 8      # Python >> is arithmetic shift
+            if d < -128:
+                d = -128
+            elif d > 127:
+                d = 127
         e = exp_rom[d & 0xFF]
         exps.append(e)
         acc = (acc + e) & 0xFFFFFFFF  # signed 32-bit reduce_sum, exp is >= 0
@@ -359,6 +385,10 @@ class GraphCompiler:
 
         # Track which tensors have valid data in SRAM (skip DMA_LOAD for these)
         self.sram_live = set()
+
+        # TNP-013 (t70): softmax outputs are Q0.7 probabilities; a Gemm whose
+        # A operand comes from this set requantizes with shift = 7.
+        self.q07_tensors = set()
 
         # Quantization scales
         self.quant_scales = {}
@@ -1160,36 +1190,64 @@ class GraphCompiler:
                 transB = attr.i
 
         # Weight shape
-        W = quant_data[weight_name]
-        if transB:
-            # W is [N, K], GEMM computes input @ W^T = [M, K] @ [K, N]
-            N, K = W.shape
+        # TNP-013 (t70): operand B may be an activation tensor (attention
+        # Q@K^T, P@V) instead of an initializer.  Then B must already be live
+        # in SRAM with its own descriptor (no DMA_LOAD for B).
+        b_is_initializer = weight_name in quant_data
+        if b_is_initializer:
+            W = quant_data[weight_name]
+            if transB:
+                # W is [N, K], GEMM computes input @ W^T = [M, K] @ [K, N]
+                N, K = W.shape
+            else:
+                K, N = W.shape
         else:
-            K, N = W.shape
+            if (weight_name not in self.sram_live or
+                    weight_name not in self.tdesc_id):
+                raise RuntimeError(
+                    "Gemm: operand B '%s' is neither an initializer nor a "
+                    "live SRAM tensor" % weight_name)
+            b_shape = tuple(tensor_shapes.get(weight_name, (1,)))
+            if len(b_shape) != 2:
+                raise RuntimeError(
+                    "Gemm: activation B '%s' must be 2-D, got shape %s"
+                    % (weight_name, b_shape))
+            if transB:
+                N, K = b_shape
+            else:
+                K, N = b_shape
 
         # Input shape: [M, K]
         in_sram, in_size = self.sram_allocs[input_name]
         in_shape = tensor_shapes.get(input_name, (1, K))
         M = in_shape[0] if len(in_shape) > 1 else 1
+        if len(in_shape) == 2 and int(in_shape[1]) != int(K):
+            raise RuntimeError(
+                "Gemm: A shape %s incompatible with B (K=%d, N=%d, transB=%d)"
+                % (in_shape, K, N, transB))
 
-        # Allocate SRAM for weight
-        w_size = W.size
-        w_sram = self._alloc_sram(weight_name, w_size)
-        w_ddr = self.ddr_allocs[weight_name][0]
+        if b_is_initializer:
+            # Allocate SRAM for weight
+            w_size = W.size
+            w_sram = self._alloc_sram(weight_name, w_size)
+            w_ddr = self.ddr_allocs[weight_name][0]
 
-        # Weight needs to be stored as [K, N] for non-transposed GEMM
-        # If transB=1, weight is [N, K] and we use TRANSPOSE_B flag
-        if transB:
-            # Store weight as [N, K] in row-major, use transpose flag
-            w_shape = [N, K]
+            # Weight needs to be stored as [K, N] for non-transposed GEMM
+            # If transB=1, weight is [N, K] and we use TRANSPOSE_B flag
+            if transB:
+                # Store weight as [N, K] in row-major, use transpose flag
+                w_shape = [N, K]
+            else:
+                w_shape = [K, N]
+
+            w_id = self._add_tdesc(weight_name, w_ddr, w_sram, w_size, w_shape)
+
+            # DMA_LOAD weight
+            self._emit(encode_instr(OP_G_DMA_LOAD, src0=w_id))
+            self.sram_live.add(weight_name)
         else:
-            w_shape = [K, N]
-
-        w_id = self._add_tdesc(weight_name, w_ddr, w_sram, w_size, w_shape)
-
-        # DMA_LOAD weight
-        self._emit(encode_instr(OP_G_DMA_LOAD, src0=w_id))
-        self.sram_live.add(weight_name)
+            # activation B: already in SRAM with a valid descriptor
+            w_id = self.tdesc_id[weight_name]
 
         # DMA_LOAD input (only if not already in SRAM from a previous op)
         in_id = self.tdesc_id[input_name]
@@ -1206,7 +1264,12 @@ class GraphCompiler:
         out_id = self._add_tdesc(output_name, out_ddr, out_sram, out_size, out_shape)
 
         # Compute requant params
-        shift = max(0, int(math.ceil(math.log2(max(K, 1)))))
+        # TNP-013 (t70): if A comes from a softmax (Q0.7 probabilities), the
+        # accumulator is Q0.7 * INT8 -> requantize with shift = 7.
+        if input_name in self.q07_tensors:
+            shift = 7
+        else:
+            shift = max(0, int(math.ceil(math.log2(max(K, 1)))))
         scale_int = 1
         # Encode: imm0 = scale[7:0] | (shift[7:0] << 8)
         imm0 = (scale_int & 0xFF) | ((shift & 0xFF) << 8)
@@ -1221,7 +1284,10 @@ class GraphCompiler:
                                 src0=in_id, src1=w_id, dst=out_id,
                                 imm0=imm0))
 
-        # Handle bias
+        # Handle bias (only initializer bias is supported)
+        if bias_name and bias_name not in quant_data:
+            print("WARNING: Gemm bias '%s' is not an initializer, ignored"
+                  % bias_name)
         if bias_name and bias_name in quant_data:
             bias_q = quant_data[bias_name]
             b_size = bias_q.size
@@ -1274,19 +1340,32 @@ class GraphCompiler:
     def _lower_softmax(self, op, quant_data, current_data, tensor_shapes):
         """Lower Softmax (axis=-1, INT8) via softmax_engine.
 
-        graph_dispatch GD_EXEC_SOFTMAX drives sm_length = td0.size_bytes and
-        sm_cmd_dtype = td0.dtype, so the source descriptor of every
-        OP_G_SOFTMAX instruction must describe exactly one row
-        (size_bytes = L, dtype = 0).  For [1, L] the input descriptor already
-        is that row; for M > 1 rows one (src, dst) row descriptor pair is
-        created per row (2*M extra TDs)."""
+        TNP-013 (t70) attention extensions (compiler-specific ONNX attributes
+        on the Softmax node):
+          * attn_scale (float, default 1.0) -> Q8.8 imm0
+            scale_q88 = clamp(round(attn_scale*256), 1, 65535); imm0 = 0 when
+            the attribute is absent (hardware default 256).
+          * causal (int, default 0) -> flags bit4 GFLAG_CAUSAL_MASK (0x10).
+
+        rows == 1: the source descriptor must be exactly one row
+        (size_bytes = L, dtype = 0) as before; imm1 = imm2 = 0.
+        rows > 1: a single OP_G_SOFTMAX over the whole [rows, L] tensor:
+        src0 = input TD (size rows*L), dst = output TD, imm1 = 0 (causal
+        limit base), imm2 = rows; the dispatcher uses shape1 = L as the row
+        length and walks all rows internally (t69 RTL)."""
         input_name = op.input[0]
         output_name = op.output[0]
 
         axis = -1
+        attn_scale = None
+        causal = 0
         for attr in op.attribute:
             if attr.name == 'axis':
                 axis = attr.i
+            elif attr.name == 'attn_scale':
+                attn_scale = float(attr.f)
+            elif attr.name == 'causal':
+                causal = int(attr.i)
 
         in_shape = tuple(tensor_shapes.get(input_name, (1,)))
         if len(in_shape) == 0:
@@ -1299,6 +1378,15 @@ class GraphCompiler:
                 % (axis, in_shape))
         L = int(in_shape[-1])
         M_rows = int(np.prod(in_shape[:-1])) if len(in_shape) > 1 else 1
+
+        # attention extension attributes
+        if attn_scale is None:
+            imm0 = 0                       # absent -> hardware default 256
+        else:
+            scale_q88 = int(round(attn_scale * 256.0))
+            scale_q88 = max(1, min(65535, scale_q88))
+            imm0 = scale_q88
+        flags = GFLAG_CAUSAL_MASK if causal else 0
 
         in_id = self.tdesc_id[input_name]
         if input_name not in self.sram_live:
@@ -1321,15 +1409,16 @@ class GraphCompiler:
             else:
                 src_td = self._add_tdesc(input_name + '_row', 0, in_sram, L,
                                          [1, L])
-            self._emit(encode_instr(OP_G_SOFTMAX, src0=src_td, dst=out_id))
+            self._emit(encode_instr(OP_G_SOFTMAX, src0=src_td, dst=out_id,
+                                    flags=flags, imm0=imm0, imm1=0, imm2=0))
         else:
-            for r in range(M_rows):
-                src_td = self._add_tdesc("%s_row%d" % (input_name, r), 0,
-                                         in_sram + r * L, L, [1, L])
-                dst_td = self._add_tdesc("%s_row%d" % (output_name, r), 0,
-                                         out_sram + r * L, L, [1, L])
-                self._emit(encode_instr(OP_G_SOFTMAX, src0=src_td, dst=dst_td))
+            # multi-row: one instruction for the whole [rows, L] tensor
+            self._emit(encode_instr(OP_G_SOFTMAX, src0=in_id, dst=out_id,
+                                    flags=flags, imm0=imm0, imm1=0,
+                                    imm2=M_rows))
 
+        # softmax outputs are Q0.7 probabilities -> downstream Gemm uses shift=7
+        self.q07_tensors.add(output_name)
         self.sram_live.add(output_name)
         current_data[output_name] = None
 
@@ -2183,12 +2272,16 @@ class GraphCompiler:
         """Compute golden output using pure int8 arithmetic."""
         input_name = self.graph.input[0].name
         tensors = {input_name: quant_data[input_name].flatten().astype(np.int8)}
+        # TNP-013 (t70): softmax outputs are Q0.7 -> downstream Gemm shift = 7
+        q07 = set()
 
         for op in ops:
             if op.op_type == 'Gemm':
                 inp = tensors[op.input[0]]
-                W = quant_data[op.input[1]]
-                bias = quant_data[op.input[2]] if len(op.input) > 2 else None
+                b_name = op.input[1]
+                bias = (quant_data[op.input[2]]
+                        if len(op.input) > 2 and op.input[2] in quant_data
+                        else None)
 
                 transB = 0
                 for attr in op.attribute:
@@ -2197,10 +2290,24 @@ class GraphCompiler:
 
                 in_shape = tensor_shapes.get(op.input[0], (1, inp.size))
                 M = in_shape[0] if len(in_shape) > 1 else 1
-                if transB:
-                    N, K = W.shape
+                if b_name in quant_data:
+                    W = quant_data[b_name]
+                    if transB:
+                        N, K = W.shape
+                    else:
+                        K, N = W.shape
                 else:
-                    K, N = W.shape
+                    # TNP-013 (t70): activation B (attention Q@K^T, P@V)
+                    b_shape = tuple(tensor_shapes.get(b_name, (1,)))
+                    if len(b_shape) != 2:
+                        raise RuntimeError(
+                            "Gemm golden: activation B '%s' must be 2-D, got %s"
+                            % (b_name, b_shape))
+                    W = tensors[b_name].reshape(b_shape).astype(np.int8)
+                    if transB:
+                        N, K = b_shape
+                    else:
+                        K, N = b_shape
 
                 A = inp.reshape(M, K).astype(np.int8)
                 if transB:
@@ -2208,7 +2315,11 @@ class GraphCompiler:
                 else:
                     B = W.reshape(K, N).astype(np.int8)
 
-                shift = max(0, int(math.ceil(math.log2(max(K, 1)))))
+                # TNP-013 (t70): A from softmax is Q0.7 -> requant shift = 7
+                if op.input[0] in q07:
+                    shift = 7
+                else:
+                    shift = max(0, int(math.ceil(math.log2(max(K, 1)))))
                 scale_int = 1
 
                 # GEMM without bias (RTL adds bias via separate EW_ADD after requant)
@@ -2574,9 +2685,15 @@ class GraphCompiler:
                 inp = tensors[op.input[0]]
                 in_shape = tuple(tensor_shapes.get(op.input[0], (inp.size,)))
                 axis = -1
+                attn_scale = None
+                causal = 0
                 for attr in op.attribute:
                     if attr.name == 'axis':
                         axis = attr.i
+                    elif attr.name == 'attn_scale':
+                        attn_scale = float(attr.f)
+                    elif attr.name == 'causal':
+                        causal = int(attr.i)
                 if axis < 0:
                     axis += len(in_shape)
                 if axis != len(in_shape) - 1:
@@ -2584,14 +2701,24 @@ class GraphCompiler:
                         "Softmax golden: only axis=-1 supported, got axis=%d shape=%s"
                         % (axis, in_shape))
                 exp_rom, recip_rom = self._softmax_luts()
+                if attn_scale is None:
+                    scale_q88 = 256
+                else:
+                    scale_q88 = int(round(attn_scale * 256.0))
+                    scale_q88 = max(1, min(65535, scale_q88))
                 inp_nd = inp.reshape(in_shape).astype(np.int8)
                 rows = inp_nd.reshape(-1, in_shape[-1])
                 out = np.zeros_like(rows, dtype=np.int8)
                 for r in range(rows.shape[0]):
-                    out[r] = np.array(_softmax_row_rtl(rows[r], exp_rom, recip_rom),
+                    # causal: row r only sees positions 0..r (limit base = imm1 = 0)
+                    causal_limit = r if causal else None
+                    out[r] = np.array(_softmax_row_rtl(rows[r], exp_rom, recip_rom,
+                                                       scale_q88=scale_q88,
+                                                       causal_limit=causal_limit),
                                       dtype=np.int8)
                 tensors[op.output[0]] = out.reshape(-1)
                 tensor_shapes[op.output[0]] = in_shape
+                q07.add(op.output[0])
 
             elif op.op_type == 'Cast':
                 # cast_engine.sv is INT8 -> INT8 byte passthrough; the ONNX

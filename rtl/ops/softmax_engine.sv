@@ -24,7 +24,8 @@ module softmax_engine (
     input  logic [15:0]        dst_base,        // SRAM base address for output probs
     input  logic [15:0]        scale_factor,    // attention scale (Q8.8)
     input  logic               causal_mask_en,  // enable causal masking
-    input  logic [15:0]        causal_limit,    // mask positions > limit to -128
+    input  logic [15:0]        causal_limit,    // mask positions > limit (+ row) to -128
+    input  logic [15:0]        rows,            // number of rows (INT8 only; 0 or 1 = one row)
     input  logic [1:0]         cmd_dtype,       // 0=INT8, 1=FP16
 
     // SRAM read port (shared for all passes)
@@ -70,7 +71,8 @@ module softmax_engine (
         S_P2_READ_W,        // request on the SRAM, data valid next cycle
         S_P2_READ_HI,       // FP16: issue the high-byte read (low byte valid here)
         S_P2_READ_HI_W,     // FP16: high-byte request on the SRAM
-        S_P2_EXP,           // SRAM data valid (INT8: latch the exp index, FP16: latch the input)
+        S_P2_EXP,           // SRAM data valid (INT8: latch x - max and the mask flag, FP16: latch the input)
+        S_P2_EXP_SC,        // INT8: scale the registered difference (one multiply), latch the exp index
         S_P2_EXP_I8,        // INT8: drive the exp LUT address from the registered index
         S_P2_EXP_S1,        // FP16: stage 1 of x - max (alignment)
         S_P2_EXP_IDX,       // FP16: stage 2a of x - max
@@ -94,6 +96,7 @@ module softmax_engine (
         S_P3_INT8_WR,       // INT8: issue the byte write (registered outputs)
         S_P3_INT8_WR2,      // INT8: byte write on the SRAM
         S_P3_WRITE_HI,      // FP16: high-byte write on the SRAM
+        S_ROW_INIT,         // INT8 multi-row: start the next row
         S_DONE
     } state_t;
 
@@ -336,6 +339,12 @@ module softmax_engine (
     // ----------------------------------------------------------------
     logic [15:0] r_length, r_src_base, r_dst_base, r_scale_factor, r_causal_limit;
     logic        r_causal_mask_en;
+    // Multi-row (INT8): row counter and per-row base offsets (running adds)
+    logic [15:0] r_rows, r_row, r_row_src_off_q, r_row_dst_off_q;
+    logic [15:0] r_row_limit;        // causal limit of the current row (base + row)
+    // INT8 pass 2: masked flag and the (x - max) difference registered before the scale multiply
+    logic        r_masked_q;
+    logic signed [7:0] r_d_q;
     logic [15:0] r_idx;
     logic [1:0]  r_dtype;           // Latched dtype: 0=INT8, 1=FP16
 
@@ -520,7 +529,8 @@ module softmax_engine (
             S_P2_READ_HI:  state_nxt = S_P2_READ_HI_W;
             S_P2_READ_HI_W: state_nxt = S_P2_EXP;   // high byte valid there
 
-            S_P2_EXP:  state_nxt = is_fp16 ? S_P2_EXP_S1 : S_P2_EXP_I8;
+            S_P2_EXP:  state_nxt = is_fp16 ? S_P2_EXP_S1 : S_P2_EXP_SC;
+            S_P2_EXP_SC: state_nxt = S_P2_EXP_I8;
             S_P2_EXP_I8: state_nxt = S_P2_FEED;
             S_P2_EXP_S1: state_nxt = S_P2_EXP_IDX;
             S_P2_EXP_IDX: state_nxt = S_P2_EXP_IDX2;
@@ -569,11 +579,17 @@ module softmax_engine (
 
             S_P3_INT8_WR:  state_nxt = S_P3_INT8_WR2;
             S_P3_INT8_WR2: begin
-                if (r_idx == r_length - 16'd1)
-                    state_nxt = S_DONE;
-                else
+                if (r_idx == r_length - 16'd1) begin
+                    if (r_row + 16'd1 < r_rows)
+                        state_nxt = S_ROW_INIT;   // more rows to go
+                    else
+                        state_nxt = S_DONE;
+                end else begin
                     state_nxt = S_P3_READ;
+                end
             end
+
+            S_ROW_INIT: state_nxt = S_P1_READ;
 
             S_P3_NORM_S1: state_nxt = S_P3_NORM_S2;
             S_P3_NORM_S2: state_nxt = S_P3_NORM_S3;
@@ -602,16 +618,31 @@ module softmax_engine (
             r_causal_mask_en<= 1'b0;
             r_causal_limit  <= '0;
             r_dtype         <= '0;
+            r_rows          <= 16'd1;
+            r_row           <= 16'd0;
+            r_row_src_off_q <= 16'd0;
+            r_row_dst_off_q <= 16'd0;
         end else if (state == S_IDLE && cmd_valid) begin
             r_length        <= length;
             r_src_base      <= src_base;
             r_dst_base      <= dst_base;
-            r_scale_factor  <= scale_factor;
+            r_scale_factor  <= (scale_factor == 16'd0) ? 16'd256 : scale_factor;   // 0 means 1.0
             r_causal_mask_en<= causal_mask_en;
             r_causal_limit  <= causal_limit;
             r_dtype         <= cmd_dtype;
+            // rows: 0 or 1 means one row; FP16 supports one row only
+            r_rows          <= (cmd_dtype == 2'd0 && rows > 16'd1) ? rows : 16'd1;
+            r_row           <= 16'd0;
+            r_row_src_off_q <= 16'd0;
+            r_row_dst_off_q <= 16'd0;
+        end else if (state == S_ROW_INIT) begin
+            // next row: bases advance by one row length, index restarts
+            r_row           <= r_row + 16'd1;
+            r_row_src_off_q <= r_row_src_off_q + r_length;
+            r_row_dst_off_q <= r_row_dst_off_q + r_length;
         end
     end
+    assign r_row_limit = r_causal_limit + r_row;
 
     // ----------------------------------------------------------------
     // Index counter (reused across passes)
@@ -621,6 +652,8 @@ module softmax_engine (
             r_idx <= '0;
         else if (state == S_IDLE && cmd_valid)
             r_idx <= '0;
+        else if (state == S_ROW_INIT)
+            r_idx <= '0;   // INT8: next row restarts at element 0
         // Pass 1 -> next element
         else if (state == S_P1_FEED && state_nxt == S_P1_READ)
             r_idx <= r_idx + 16'd1;
@@ -671,7 +704,7 @@ module softmax_engine (
             r_fp16_p1_q <= fp16_assembled;      // SRAM bytes registered first
         else if (is_fp16 && state == S_P1_FEED2) begin
             // Compare the registered element with the running max
-            if (r_causal_mask_en && r_idx > r_causal_limit) begin
+            if (r_causal_mask_en && r_idx > r_row_limit) begin
                 // Masked position: treat as -inf, don't update max
             end else if (fp16_cmp_gt(r_fp16_p1_q, r_max_val_fp16)) begin
                 r_max_val_fp16 <= r_fp16_p1_q;
@@ -865,7 +898,7 @@ module softmax_engine (
                     if (is_fp16)
                         sram_rd_addr <= r_src_base + {r_idx[14:0], 1'b0};       // idx*2 (low byte)
                     else
-                        sram_rd_addr <= r_src_base + r_idx;
+                        sram_rd_addr <= r_src_base + r_row_src_off_q + r_idx;
                 end
                 S_P1_READ_HI: begin
                     sram_rd_en   <= 1'b1;
@@ -876,7 +909,7 @@ module softmax_engine (
                     if (is_fp16)
                         sram_rd_addr <= r_src_base + {r_idx[14:0], 1'b0};
                     else
-                        sram_rd_addr <= r_src_base + r_idx;
+                        sram_rd_addr <= r_src_base + r_row_src_off_q + r_idx;
                 end
                 S_P2_READ_HI: begin
                     sram_rd_en   <= 1'b1;
@@ -890,13 +923,14 @@ module softmax_engine (
     // ----------------------------------------------------------------
     // Pass 1: reduce_max control (INT8 only)
     // ----------------------------------------------------------------
-    assign rmax_start     = (state == S_IDLE && cmd_valid && cmd_dtype == 2'd0);
+    assign rmax_start     = ((state == S_IDLE && cmd_valid && cmd_dtype == 2'd0) ||
+                            (state == S_ROW_INIT));   // INT8: running max restarts per row
     assign rmax_din_valid = (!is_fp16 && state == S_P1_FEED);
 
     // Apply causal mask: if position > causal_limit, feed -128 (INT8) or -inf (FP16)
     logic signed [7:0] masked_input;
     always_comb begin
-        if (r_causal_mask_en && r_idx > r_causal_limit)
+        if (r_causal_mask_en && r_idx > r_row_limit)
             masked_input = -8'sd128;
         else
             masked_input = signed'(sram_rd_data);
@@ -912,7 +946,7 @@ module softmax_engine (
     // ----------------------------------------------------------------
     logic [15:0] fp16_masked_input;
     always_comb begin
-        if (r_causal_mask_en && r_idx > r_causal_limit)
+        if (r_causal_mask_en && r_idx > r_row_limit)
             fp16_masked_input = 16'hFC00;  // -inf in FP16
         else
             fp16_masked_input = fp16_assembled;
@@ -925,16 +959,27 @@ module softmax_engine (
     logic signed [15:0] scaled_diff;
     logic signed [7:0]  exp_input;
 
+    // stage 1 (S_P2_EXP): d = clamp(x - max); masked positions flagged
+    // stage 2 (S_P2_EXP_SC): scaled = clamp((d * scale) >>> 8), scale in Q8.8;
+    //         scale = 256 gives scaled == d exactly (legacy behaviour)
+    logic signed [31:0] scaled_product;
+    logic signed [7:0]  exp_d;        // stage 1 result: clamp(x - max)
     always_comb begin
-        // (x - max): both are int8
         scaled_diff = 16'(signed'(masked_input)) - 16'(signed'(r_max_val));
-        // Clamp to int8 range for exp LUT input
         if (scaled_diff < -16'sd128)
-            exp_input = -8'sd128;
+            exp_d = -8'sd128;
         else if (scaled_diff > 16'sd127)
+            exp_d = 8'sd127;
+        else
+            exp_d = scaled_diff[7:0];
+        // stage 2: scale the registered difference
+        scaled_product = ($signed({{24{r_d_q[7]}}, r_d_q}) * $signed({16'b0, r_scale_factor})) >>> 8;
+        if (scaled_product < -32'sd128)
+            exp_input = -8'sd128;
+        else if (scaled_product > 32'sd127)
             exp_input = 8'sd127;
         else
-            exp_input = scaled_diff[7:0];
+            exp_input = scaled_product[7:0];
     end
 
     // Drive INT8 exp LUT address during pass 2
@@ -946,6 +991,8 @@ module softmax_engine (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             r_exp_in_q   <= '0;
+            r_masked_q   <= 1'b0;
+            r_d_q        <= 8'sd0;
             r_s1_sub     <= '0;
             r_s1_sum     <= '0;
             r_fp16_diff_q <= 16'h0000;
@@ -953,8 +1000,12 @@ module softmax_engine (
         end else begin
             if (is_fp16 && state == S_P2_EXP)
                 r_fp16_in_q <= fp16_masked_input;                 // register the SRAM bytes first
-            if (!is_fp16 && state == S_P2_EXP)
-                r_exp_in_q <= exp_input;                         // register the INT8 exp index first
+            if (!is_fp16 && state == S_P2_EXP) begin
+                r_d_q      <= exp_d;                           // register x - max first
+                r_masked_q <= r_causal_mask_en && (r_idx > r_row_limit);
+            end
+            if (!is_fp16 && state == S_P2_EXP_SC)
+                r_exp_in_q <= exp_input;                        // scaled difference (one multiply per cycle)
             if (is_fp16 && state == S_P2_EXP_S1)
                 r_s1_sub <= fp16_add_stage1(r_fp16_in_q, r_max_val_fp16 ^ 16'h8000);   // x - max
             if (is_fp16 && state == S_P2_EXP_IDX)
@@ -981,9 +1032,12 @@ module softmax_engine (
 
     // reduce_sum control (INT8 only)
     assign rsum_start     = (!is_fp16 && state == S_P1_WAIT && rmax_valid);
-    assign rsum_din_valid = (!is_fp16 && state == S_P2_FEED);
-    assign rsum_din       = 16'(signed'(exp_data));  // exp output is unsigned Q8.8, treat as int16
+    // Masked positions contribute 0 to the sum.  The last element of a row
+    // is still presented (as 0) when it is masked, so that the reduce_sum
+    // "last" flag always arrives and sum_valid is produced.
     assign rsum_din_last  = (!is_fp16 && state == S_P2_FEED) && (r_idx == r_length - 16'd1);
+    assign rsum_din_valid = (!is_fp16 && state == S_P2_FEED) && (!r_masked_q || rsum_din_last);
+    assign rsum_din       = r_masked_q ? 16'sd0 : 16'(signed'(exp_data));  // exp output is Q8.8
 
     // Write exp values to scratch SRAM during pass 2
     // INT8: write exp_data (16-bit Q8.8)
@@ -994,7 +1048,7 @@ module softmax_engine (
         if (is_fp16)
             scratch_wr_data = r_exp_fp16_q;   // latched exp value (pipelined pass 2)
         else
-            scratch_wr_data = exp_data;
+            scratch_wr_data = r_masked_q ? 16'd0 : exp_data;   // masked positions: exactly 0
     end
 
     // ----------------------------------------------------------------
@@ -1078,7 +1132,7 @@ module softmax_engine (
             if (!is_fp16 && state == S_P3_INT8_WR) begin
                 // INT8: write the registered, clamped product
                 sram_wr_en   <= 1'b1;
-                sram_wr_addr <= r_dst_base + r_idx;
+                sram_wr_addr <= r_dst_base + r_row_dst_off_q + r_idx;
                 sram_wr_data <= norm_result_q;
             end else if (is_fp16 && state == S_P3_NORM_S2) begin
                 // FP16: low byte from the registered normalised value
