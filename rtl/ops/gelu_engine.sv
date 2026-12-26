@@ -38,10 +38,12 @@ module gelu_engine (
     // ----------------------------------------------------------------
     typedef enum logic [2:0] {
         S_IDLE,
-        S_READ,       // Issue SRAM read address
-        S_LUT_WAIT,   // Wait for SRAM data (1-cycle), feed to LUT
-        S_LUT_READ,   // Wait for LUT output (1-cycle latency)
-        S_WRITE,      // Write LUT result to output SRAM
+        S_READ,       // Issue SRAM read (registered port outputs)
+        S_LUT_WAIT,   // Read on the SRAM, data valid next cycle
+        S_LUT_READ,   // Latch the SRAM byte (feeds the LUT)
+        S_LUT,        // LUT latency (registered LUT)
+        S_LUT2,       // LUT output valid: issue the write (registered port outputs)
+        S_WRITE,      // Write on the SRAM, advance the index
         S_DONE
     } state_t;
 
@@ -94,9 +96,11 @@ module gelu_engine (
         state_nxt = state;
         case (state)
             S_IDLE:     if (cmd_valid) state_nxt = S_READ;
-            S_READ:     state_nxt = S_LUT_WAIT;    // SRAM read latency
-            S_LUT_WAIT: state_nxt = S_LUT_READ;    // LUT read latency
-            S_LUT_READ: state_nxt = S_WRITE;       // LUT output ready
+            S_READ:     state_nxt = S_LUT_WAIT;    // request on the SRAM next cycle
+            S_LUT_WAIT: state_nxt = S_LUT_READ;    // SRAM data valid next cycle
+            S_LUT_READ: state_nxt = S_LUT;         // LUT output next cycle
+            S_LUT:      state_nxt = S_LUT2;        // LUT output next cycle
+            S_LUT2:     state_nxt = S_WRITE;       // write lands next cycle
             S_WRITE: begin
                 if (r_idx == r_length - 16'd1)
                     state_nxt = S_DONE;
@@ -140,28 +144,38 @@ module gelu_engine (
     // Latch SRAM read data
     // ----------------------------------------------------------------
     always_ff @(posedge clk) begin
-        if (state == S_LUT_WAIT)
-            p_rd_data <= sram_rd_data;
+        if (state == S_LUT_READ)
+            p_rd_data <= sram_rd_data;      // SRAM byte valid in S_LUT_READ
     end
 
     // ----------------------------------------------------------------
     // SRAM read control - issued during S_READ
     // ----------------------------------------------------------------
-    assign sram_rd_en   = (state == S_READ);
-    assign sram_rd_addr = r_src_base + r_idx;
-
-    // ----------------------------------------------------------------
-    // LUT address - driven during S_LUT_WAIT (data available from SRAM)
-    // The LUT output will be ready in S_LUT_READ
-    // ----------------------------------------------------------------
-    assign lut_addr = (state == S_LUT_WAIT) ? sram_rd_data : p_rd_data;
-
-    // ----------------------------------------------------------------
-    // SRAM write - during S_WRITE, LUT output is stable
-    // ----------------------------------------------------------------
-    assign sram_wr_en   = (state == S_WRITE);
-    assign sram_wr_addr = r_dst_base + r_idx;
-    assign sram_wr_data = lut_data;
+    // SRAM port outputs are registered: the read is issued in S_READ and is
+    // on the SRAM in S_LUT_WAIT; the LUT (registered) output is valid in
+    // S_LUT2, where the write is issued; it is on the SRAM in S_WRITE.  No
+    // engine logic sits on the shared SRAM port pins.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_rd_en   <= 1'b0;
+            sram_rd_addr <= '0;
+            sram_wr_en   <= 1'b0;
+            sram_wr_addr <= '0;
+            sram_wr_data <= '0;
+        end else begin
+            sram_rd_en <= 1'b0;
+            sram_wr_en <= 1'b0;
+            if (state == S_READ) begin
+                sram_rd_en   <= 1'b1;
+                sram_rd_addr <= r_src_base + r_idx;
+            end
+            if (state == S_LUT2) begin
+                sram_wr_en   <= 1'b1;
+                sram_wr_addr <= r_dst_base + r_idx;
+                sram_wr_data <= lut_data;
+            end
+        end
+    end
 
     // ----------------------------------------------------------------
     // Status and handshake
@@ -169,5 +183,8 @@ module gelu_engine (
     assign cmd_ready = (state == S_IDLE);
     assign busy      = (state != S_IDLE);
     assign done      = (state == S_DONE);
+
+    // LUT input is the registered SRAM byte
+    assign lut_addr = p_rd_data;
 
 endmodule

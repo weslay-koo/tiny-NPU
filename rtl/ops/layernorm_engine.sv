@@ -53,23 +53,43 @@ module layernorm_engine (
     // ----------------------------------------------------------------
     // FSM States
     // ----------------------------------------------------------------
-    typedef enum logic [4:0] {
+    typedef enum logic [5:0] {
         S_IDLE,
-        S_P1_READ,           // Pass 1: read input (INT8: 1 byte; FP16: low byte)
-        S_P1_READ_HI,        // Pass 1 FP16: read high byte of input element
+        S_P1_READ,           // Pass 1: issue the input read (registered port outputs)
+        S_P1_READ_W,         // request on the SRAM, byte valid here
+        S_P1_READ_D,      // S_P1_READ: read data valid (SRAM output register)
+        S_P1_READ_HI,        // Pass 1 FP16: issue the high-byte read
+        S_P1_READ_HI_W,      // high byte valid here
+        S_P1_READ_HI_D,      // S_P1_READ_HI: read data valid (SRAM output register)
         S_P1_FEED,           // Pass 1: feed element to mean_var_engine / FP16 accum
         S_P1_WAIT,           // Pass 1: wait for mean/var result (INT8 only)
         S_P1_FP16_FINALIZE,  // Pass 1 FP16: compute mean and variance from sums
         S_RSQRT,             // Compute rsqrt of variance
         S_RSQRT_LATCH,       // Latch rsqrt result (1-cycle LUT latency)
-        S_P2_READ,           // Pass 2: read input low byte (INT8: input+beta)
-        S_P2_READ_HI,        // Pass 2 FP16: read input high byte
-        S_P2_READ_GAMMA,     // Pass 2 FP16: read gamma low byte
-        S_P2_READ_GAMMA_HI,  // Pass 2 FP16: read gamma high byte
-        S_P2_READ_BETA,      // Pass 2 FP16: read beta low byte
-        S_P2_READ_BETA_HI,   // Pass 2 FP16: read beta high byte
-        S_P2_COMPUTE,        // Pass 2: compute normalized output
-        S_P2_WRITE_HI,       // Pass 2 FP16: write high byte of output
+        S_P2_READ,           // Pass 2: issue the input (INT8: + beta) read
+        S_P2_READ_W,         // bytes valid here
+        S_P2_READ_D,      // S_P2_READ: read data valid (SRAM output register)
+        S_P2_READ_HI,        // Pass 2 FP16: issue the input high-byte read
+        S_P2_READ_HI_W,
+        S_P2_READ_HI_D,      // S_P2_READ_HI: read data valid (SRAM output register)
+        S_P2_READ_GAMMA,     // Pass 2 FP16: issue the gamma low-byte read
+        S_P2_READ_GAMMA_W,
+        S_P2_READ_GAMMA_D,      // S_P2_READ_GAMMA: read data valid (SRAM output register)
+        S_P2_READ_GAMMA_HI,  // Pass 2 FP16: issue the gamma high-byte read
+        S_P2_READ_GAMMA_HI_W,
+        S_P2_READ_GAMMA_HI_D,      // S_P2_READ_GAMMA_HI: read data valid (SRAM output register)
+        S_P2_READ_BETA,      // Pass 2 FP16: issue the beta low-byte read
+        S_P2_READ_BETA_W,
+        S_P2_READ_BETA_D,      // S_P2_READ_BETA: read data valid (SRAM output register)
+        S_P2_READ_BETA_HI,   // Pass 2 FP16: issue the beta high-byte read
+        S_P2_READ_BETA_HI_W,
+        S_P2_READ_BETA_HI_D,      // S_P2_READ_BETA_HI: read data valid (SRAM output register)
+        S_P2_COMPUTE,        // Pass 2: stage 1 of the normalize math (x - mean) * inv_std
+        S_P2_SCALE,          // stage 2: * gamma (INT8 issues the write here)
+        S_P2_SCALE2,         // FP16: + beta, issue the low-byte write
+        S_P2_COMPUTE_W,      // write on the SRAM
+        S_P2_WRITE_HI,       // Pass 2 FP16: issue the high-byte write
+        S_P2_WRITE_HI_W,     // high-byte write on the SRAM
         S_DONE
     } state_t;
 
@@ -244,15 +264,18 @@ module layernorm_engine (
             S_IDLE: if (cmd_valid) state_nxt = S_P1_READ;
 
             // === Pass 1 ===
-            S_P1_READ: begin
+            S_P1_READ:    state_nxt = S_P1_READ_W;
+            S_P1_READ_W:  state_nxt = S_P1_READ_D;
+            S_P1_READ_D:  begin
                 if (r_dtype == 2'd1)
                     state_nxt = S_P1_READ_HI;  // FP16: need high byte
                 else
-                    state_nxt = S_P1_FEED;      // INT8: data ready
+                    state_nxt = S_P1_FEED;      // INT8: data latched, feed
             end
 
-            S_P1_READ_HI:
-                state_nxt = S_P1_FEED;  // FP16: both bytes read, feed
+            S_P1_READ_HI:   state_nxt = S_P1_READ_HI_W;
+            S_P1_READ_HI_W: state_nxt = S_P1_READ_HI_D;
+            S_P1_READ_HI_D: state_nxt = S_P1_FEED;  // FP16: both bytes read, feed
 
             S_P1_FEED: begin
                 if (r_idx == r_length - 16'd1) begin
@@ -276,38 +299,47 @@ module layernorm_engine (
             S_RSQRT_LATCH:  state_nxt = S_P2_READ;
 
             // === Pass 2 ===
-            S_P2_READ: begin
+            S_P2_READ:    state_nxt = S_P2_READ_W;
+            S_P2_READ_W:  state_nxt = S_P2_READ_D;
+            S_P2_READ_D: begin
                 if (r_dtype == 2'd1)
                     state_nxt = S_P2_READ_HI;      // FP16: read input high byte
                 else
-                    state_nxt = S_P2_COMPUTE;       // INT8: data ready, compute
+                    state_nxt = S_P2_COMPUTE;       // INT8: data latched, compute
             end
 
-            S_P2_READ_HI:
-                state_nxt = S_P2_READ_GAMMA;        // FP16: input done, read gamma
+            S_P2_READ_HI:     state_nxt = S_P2_READ_HI_W;
+            S_P2_READ_HI_W:   state_nxt = S_P2_READ_HI_D;
+            S_P2_READ_HI_D:   state_nxt = S_P2_READ_GAMMA;     // FP16: input done, read gamma
 
-            S_P2_READ_GAMMA:
-                state_nxt = S_P2_READ_GAMMA_HI;     // FP16: gamma low byte read
+            S_P2_READ_GAMMA:     state_nxt = S_P2_READ_GAMMA_W;
+            S_P2_READ_GAMMA_W:   state_nxt = S_P2_READ_GAMMA_D;
+            S_P2_READ_GAMMA_D:   state_nxt = S_P2_READ_GAMMA_HI; // FP16: gamma low byte read
 
-            S_P2_READ_GAMMA_HI:
-                state_nxt = S_P2_READ_BETA;          // FP16: gamma done, read beta
+            S_P2_READ_GAMMA_HI:     state_nxt = S_P2_READ_GAMMA_HI_W;
+            S_P2_READ_GAMMA_HI_W:   state_nxt = S_P2_READ_GAMMA_HI_D;
+            S_P2_READ_GAMMA_HI_D:   state_nxt = S_P2_READ_BETA;   // FP16: gamma done, read beta
 
-            S_P2_READ_BETA:
-                state_nxt = S_P2_READ_BETA_HI;       // FP16: beta low byte read
+            S_P2_READ_BETA:     state_nxt = S_P2_READ_BETA_W;
+            S_P2_READ_BETA_W:   state_nxt = S_P2_READ_BETA_D;
+            S_P2_READ_BETA_D:   state_nxt = S_P2_READ_BETA_HI;    // FP16: beta low byte read
 
-            S_P2_READ_BETA_HI:
-                state_nxt = S_P2_COMPUTE;             // FP16: all params read, compute
+            S_P2_READ_BETA_HI:     state_nxt = S_P2_READ_BETA_HI_W;
+            S_P2_READ_BETA_HI_W:   state_nxt = S_P2_READ_BETA_HI_D;
+            S_P2_READ_BETA_HI_D:   state_nxt = S_P2_COMPUTE;       // FP16: all params read, compute
 
-            S_P2_COMPUTE: begin
-                if (r_dtype == 2'd1) begin
+            S_P2_COMPUTE:   state_nxt = S_P2_SCALE;              // one multiply per cycle
+            S_P2_SCALE:    state_nxt = S_P2_SCALE2;
+            S_P2_SCALE2:   state_nxt = S_P2_COMPUTE_W;             // low byte / INT8 write on the SRAM
+            S_P2_COMPUTE_W: begin
+                if (r_dtype == 2'd1)
                     state_nxt = S_P2_WRITE_HI;       // FP16: need to write high byte too
-                end else begin
+                else
                     state_nxt = (r_idx == r_length - 16'd1) ? S_DONE : S_P2_READ;
-                end
             end
 
-            S_P2_WRITE_HI:
-                state_nxt = (r_idx == r_length - 16'd1) ? S_DONE : S_P2_READ;
+            S_P2_WRITE_HI:     state_nxt = S_P2_WRITE_HI_W;
+            S_P2_WRITE_HI_W:   state_nxt = (r_idx == r_length - 16'd1) ? S_DONE : S_P2_READ;
 
             S_DONE: state_nxt = S_IDLE;
             default: state_nxt = S_IDLE;
@@ -351,11 +383,11 @@ module layernorm_engine (
             r_idx <= '0;  // reset for pass 2 (INT8)
         else if (state == S_P1_FP16_FINALIZE)
             r_idx <= '0;  // reset for pass 2 (FP16)
-        else if (state == S_P2_COMPUTE && r_dtype == 2'd0 && state_nxt == S_P2_READ)
+        else if (state == S_P2_COMPUTE_W && r_dtype == 2'd0 && state_nxt == S_P2_READ)
             r_idx <= r_idx + 16'd1;
-        else if (state == S_P2_WRITE_HI && state_nxt == S_P2_READ)
+        else if (state == S_P2_WRITE_HI_W && state_nxt == S_P2_READ)
             r_idx <= r_idx + 16'd1;  // FP16: advance after writing both bytes
-        else if (state == S_P2_COMPUTE && r_dtype == 2'd0 && state_nxt == S_DONE)
+        else if (state == S_P2_COMPUTE_W && r_dtype == 2'd0 && state_nxt == S_DONE)
             r_idx <= r_idx;  // hold at final index
     end
 
@@ -367,13 +399,13 @@ module layernorm_engine (
             lo_byte <= '0;
         end else begin
             // Capture low byte on the read state preceding the high-byte read
-            if (state == S_P1_READ && r_dtype == 2'd1)
+            if (state == S_P1_READ_D && r_dtype == 2'd1)
                 lo_byte <= sram_rd0_data;
-            else if (state == S_P2_READ && r_dtype == 2'd1)
+            else if (state == S_P2_READ_D && r_dtype == 2'd1)
                 lo_byte <= sram_rd0_data;
-            else if (state == S_P2_READ_GAMMA && r_dtype == 2'd1)
+            else if (state == S_P2_READ_GAMMA_D && r_dtype == 2'd1)
                 lo_byte <= sram_rd0_data;
-            else if (state == S_P2_READ_BETA && r_dtype == 2'd1)
+            else if (state == S_P2_READ_BETA_D && r_dtype == 2'd1)
                 lo_byte <= sram_rd1_data;
         end
     end
@@ -386,19 +418,19 @@ module layernorm_engine (
             fp16_beta_val  <= '0;
         end else begin
             // Pass 1: assemble input FP16 value
-            if (state == S_P1_READ_HI)
+            if (state == S_P1_READ_HI_D)
                 fp16_rd_val <= {sram_rd0_data, lo_byte};
 
             // Pass 2: assemble input FP16 value
-            if (state == S_P2_READ_HI)
+            if (state == S_P2_READ_HI_D)
                 fp16_rd_val <= {sram_rd0_data, lo_byte};
 
             // Pass 2: assemble gamma FP16 value
-            if (state == S_P2_READ_GAMMA_HI)
+            if (state == S_P2_READ_GAMMA_HI_D)
                 fp16_gamma_val <= {sram_rd0_data, lo_byte};
 
             // Pass 2: assemble beta FP16 value
-            if (state == S_P2_READ_BETA_HI)
+            if (state == S_P2_READ_BETA_HI_D)
                 fp16_beta_val <= {sram_rd1_data, lo_byte};
         end
     end
@@ -408,7 +440,12 @@ module layernorm_engine (
     // ----------------------------------------------------------------
     assign mv_start     = (state == S_IDLE && cmd_valid && cmd_dtype == 2'd0);
     assign mv_din_valid = (state == S_P1_FEED && r_dtype == 2'd0);
-    assign mv_din       = signed'(sram_rd0_data);
+    logic [7:0] p_p1;   // INT8 pass-1 input byte (latched in S_P1_READ_W)
+    always_ff @(posedge clk) begin
+        if (state == S_P1_READ_D && r_dtype == 2'd0)
+            p_p1 <= sram_rd0_data;
+    end
+    assign mv_din       = signed'(p_p1);
     assign mv_din_last  = (state == S_P1_FEED) && (r_idx == r_length - 16'd1) && (r_dtype == 2'd0);
 
     // Latch mean after pass 1 (INT8 path)
@@ -491,61 +528,66 @@ module layernorm_engine (
     // ----------------------------------------------------------------
     // SRAM read port control
     // ----------------------------------------------------------------
-    always_comb begin
-        sram_rd0_en   = 1'b0;
-        sram_rd0_addr = '0;
-        sram_rd1_en   = 1'b0;
-        sram_rd1_addr = '0;
-
-        if (r_dtype == 2'd0) begin
-            // ============ INT8 path (unchanged) ============
-            if (state == S_P1_READ) begin
-                sram_rd0_en   = 1'b1;
-                sram_rd0_addr = r_src_base + r_idx;
-            end else if (state == S_P2_READ) begin
-                sram_rd0_en   = 1'b1;
-                sram_rd0_addr = r_src_base + r_idx;
-                sram_rd1_en   = 1'b1;
-                sram_rd1_addr = r_beta_base + r_idx;
-            end
+    // SRAM port outputs are registered: each read is issued in the READ
+    // state and is on the SRAM in the following wait state (where the data
+    // is latched).  No engine logic sits on the shared SRAM port pins.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_rd0_en   <= 1'b0;
+            sram_rd0_addr <= '0;
+            sram_rd1_en   <= 1'b0;
+            sram_rd1_addr <= '0;
         end else begin
-            // ============ FP16 path ============
-            // Pass 1: read input as 2 bytes (little-endian: low byte first)
-            // Each FP16 element at byte address = src_base + idx*2 + 0/1
-            if (state == S_P1_READ) begin
-                sram_rd0_en   = 1'b1;
-                sram_rd0_addr = r_src_base + {r_idx[14:0], 1'b0};  // idx*2 + 0
-            end else if (state == S_P1_READ_HI) begin
-                sram_rd0_en   = 1'b1;
-                sram_rd0_addr = r_src_base + {r_idx[14:0], 1'b0} + 16'd1;  // idx*2 + 1
-            end
-
-            // Pass 2: read input (2B), gamma (2B on rd0), beta (2B on rd1)
-            else if (state == S_P2_READ) begin
-                sram_rd0_en   = 1'b1;
-                sram_rd0_addr = r_src_base + {r_idx[14:0], 1'b0};  // input low
-            end else if (state == S_P2_READ_HI) begin
-                sram_rd0_en   = 1'b1;
-                sram_rd0_addr = r_src_base + {r_idx[14:0], 1'b0} + 16'd1;  // input high
-            end else if (state == S_P2_READ_GAMMA) begin
-                sram_rd0_en   = 1'b1;
-                sram_rd0_addr = r_gamma_base + {r_idx[14:0], 1'b0};  // gamma low
-            end else if (state == S_P2_READ_GAMMA_HI) begin
-                sram_rd0_en   = 1'b1;
-                sram_rd0_addr = r_gamma_base + {r_idx[14:0], 1'b0} + 16'd1;  // gamma high
-            end else if (state == S_P2_READ_BETA) begin
-                sram_rd1_en   = 1'b1;
-                sram_rd1_addr = r_beta_base + {r_idx[14:0], 1'b0};  // beta low
-            end else if (state == S_P2_READ_BETA_HI) begin
-                sram_rd1_en   = 1'b1;
-                sram_rd1_addr = r_beta_base + {r_idx[14:0], 1'b0} + 16'd1;  // beta high
-            end
+            sram_rd0_en <= 1'b0;
+            sram_rd1_en <= 1'b0;
+            case (state)
+                S_P1_READ: begin
+                    sram_rd0_en   <= 1'b1;
+                    sram_rd0_addr <= r_src_base + r_idx;
+                end
+                S_P1_READ_HI: begin
+                    sram_rd0_en   <= 1'b1;
+                    sram_rd0_addr <= r_src_base + {r_idx[14:0], 1'b0} + 16'd1;  // idx*2 + 1
+                end
+                S_P2_READ: begin
+                    if (r_dtype == 2'd0) begin
+                        sram_rd0_en   <= 1'b1;
+                        sram_rd0_addr <= r_src_base + r_idx;
+                        sram_rd1_en   <= 1'b1;
+                        sram_rd1_addr <= r_beta_base + r_idx;
+                    end else begin
+                        sram_rd0_en   <= 1'b1;
+                        sram_rd0_addr <= r_src_base + {r_idx[14:0], 1'b0};  // input low
+                    end
+                end
+                S_P2_READ_HI: begin
+                    sram_rd0_en   <= 1'b1;
+                    sram_rd0_addr <= r_src_base + {r_idx[14:0], 1'b0} + 16'd1;  // input high
+                end
+                S_P2_READ_GAMMA: begin
+                    sram_rd0_en   <= 1'b1;
+                    sram_rd0_addr <= r_gamma_base + {r_idx[14:0], 1'b0};  // gamma low
+                end
+                S_P2_READ_GAMMA_HI: begin
+                    sram_rd0_en   <= 1'b1;
+                    sram_rd0_addr <= r_gamma_base + {r_idx[14:0], 1'b0} + 16'd1;  // gamma high
+                end
+                S_P2_READ_BETA: begin
+                    sram_rd1_en   <= 1'b1;
+                    sram_rd1_addr <= r_beta_base + {r_idx[14:0], 1'b0};  // beta low
+                end
+                S_P2_READ_BETA_HI: begin
+                    sram_rd1_en   <= 1'b1;
+                    sram_rd1_addr <= r_beta_base + {r_idx[14:0], 1'b0} + 16'd1;  // beta high
+                end
+                default: ;
+            endcase
         end
     end
 
     // Pipeline registers for pass 2 data (INT8 path)
     always_ff @(posedge clk) begin
-        if (state == S_P2_READ && r_dtype == 2'd0) begin
+        if (state == S_P2_READ_D && r_dtype == 2'd0) begin
             p_input <= signed'(sram_rd0_data);
             p_beta  <= signed'(sram_rd1_data);
             // For gamma, we assume it's unity-scaled or stored with input
@@ -559,31 +601,41 @@ module layernorm_engine (
     // Pass 2: Normalize computation (INT8 path - unchanged)
     // out = ((in - mean) * inv_std) * gamma + beta -> requant to int8
     // ----------------------------------------------------------------
-    logic signed [15:0] centered;       // in - mean
-    logic signed [31:0] scaled;         // centered * inv_std
-    logic signed [31:0] gamma_applied;  // scaled * gamma
-    logic signed [31:0] bias_added;     // + beta
+    // The normalize math is pipelined over three cycles so that no path
+    // holds more than one multiply:
+    //   S_P2_COMPUTE : scaled_q = (x - mean) * inv_std            (INT8: raw Q8.24 product)
+    //   S_P2_SCALE   : INT8 : issue write = clamp((scaled_q >>> 16) * gamma >>> 7 + beta)
+    //                  FP16 : gamma_q = scaled_q * gamma
+    //   S_P2_SCALE2  : FP16 : issue low-byte write of gamma_q + beta
+    logic signed [15:0] centered;       // (x - mean) in Q8.8
+    logic signed [31:0] r_scaled_q;     // INT8 stage-1 product (Q8.24)
+    logic signed [31:0] r_gamma_q;      // INT8 stage-2 product (scaled * gamma >>> 7)
+    logic [15:0] fp16_centered;
+    logic [15:0] r_fp16_scaled_q;       // FP16 stage-1 result
+    logic [15:0] r_fp16_gamma_q;        // FP16 stage-2 result
+    logic signed [31:0] bias_added;
     logic signed [7:0]  norm_result;
 
     always_comb begin
-        // Center: (in[i] - mean) where in is int8 and mean is Q8.8
-        // Convert input to Q8.8 first: in << 8
-        centered = (16'(signed'(p_input)) <<< 8) - r_mean;  // Q8.8
+        centered      = (16'(signed'(p_input)) <<< 8) - r_mean;                  // Q8.8
+        fp16_centered = fp16_sub(fp16_rd_val, r_mean_fp16);
+    end
 
-        // Scale by inv_std (Q0.16): result is Q8.24, take upper bits
-        scaled = 32'(signed'(centered)) * 32'(signed'({1'b0, r_inv_std}));
-        // scaled is Q8.24 (8.8 * 0.16 = 8.24)
-        // Shift right by 16 to get Q8.8
-        scaled = scaled >>> 16;
+    always_ff @(posedge clk) begin
+        if (state == S_P2_COMPUTE) begin
+            r_scaled_q      <= 32'(signed'(centered)) * 32'(signed'({1'b0, r_inv_std}));  // Q8.24
+            r_fp16_scaled_q <= fp16_mul(fp16_centered, r_inv_std_fp16);
+        end
+        if (state == S_P2_SCALE) begin
+            r_gamma_q      <= ((r_scaled_q >>> 16) * 32'(signed'(p_gamma))) >>> 7;   // INT8: one multiply
+            if (r_dtype == 2'd1)
+                r_fp16_gamma_q <= fp16_mul(r_fp16_scaled_q, fp16_gamma_val);
+        end
+    end
 
-        // Apply gamma (int8, representing scale ~1.0 when gamma=127)
-        // gamma_applied = scaled * gamma / 128 (normalize gamma to ~1.0)
-        gamma_applied = (scaled * 32'(signed'(p_gamma))) >>> 7;
-
-        // Add beta (int8, sign-extend to Q8.8 by shifting left 8)
-        bias_added = gamma_applied + (32'(signed'(p_beta)) <<< 8);
-
-        // Requantize: shift right by 8 to get int8 from Q8.8
+    // INT8 stage 3 (S_P2_SCALE2): registered gamma product + beta (Q8.8), saturate
+    always_comb begin
+        bias_added    = r_gamma_q + (32'(signed'(p_beta)) <<< 8);
         if ((bias_added >>> 8) > 32'sd127)
             norm_result = 8'sd127;
         else if ((bias_added >>> 8) < -32'sd128)
@@ -592,58 +644,41 @@ module layernorm_engine (
             norm_result = bias_added[15:8];
     end
 
-    // ----------------------------------------------------------------
-    // Pass 2: Normalize computation (FP16 path)
-    // centered = fp16_sub(x, mean)
-    // scaled   = fp16_mul(centered, inv_std)
-    // gamma_ap = fp16_mul(scaled, gamma)
-    // result   = fp16_add(gamma_ap, beta)
-    // ----------------------------------------------------------------
-    logic [15:0] fp16_centered;
-    logic [15:0] fp16_scaled;
-    logic [15:0] fp16_gamma_applied;
-    logic [15:0] fp16_norm_result;
-
-    always_comb begin
-        fp16_centered     = fp16_sub(fp16_rd_val, r_mean_fp16);
-        fp16_scaled       = fp16_mul(fp16_centered, r_inv_std_fp16);
-        fp16_gamma_applied = fp16_mul(fp16_scaled, fp16_gamma_val);
-        fp16_norm_result  = fp16_add(fp16_gamma_applied, fp16_beta_val);
-    end
-
-    // Register to hold FP16 result for 2-byte write
+    // Register to hold the FP16 result for the 2-byte write
     logic [15:0] r_fp16_wr_val;
 
     always_ff @(posedge clk) begin
-        if (state == S_P2_COMPUTE && r_dtype == 2'd1)
-            r_fp16_wr_val <= fp16_norm_result;
+        if (state == S_P2_SCALE2 && r_dtype == 2'd1)
+            r_fp16_wr_val <= fp16_add(r_fp16_gamma_q, fp16_beta_val);
     end
-
     // ----------------------------------------------------------------
     // SRAM write
     // INT8: write during S_P2_COMPUTE (1 byte)
-    // FP16: write low byte during S_P2_COMPUTE, high byte during S_P2_WRITE_HI
+    // FP16: write low byte during S_P2_SCALE2, high byte during S_P2_WRITE_HI
     // ----------------------------------------------------------------
-    always_comb begin
-        sram_wr_en   = 1'b0;
-        sram_wr_addr = '0;
-        sram_wr_data = '0;
-
-        if (r_dtype == 2'd0) begin
-            // INT8 path
-            sram_wr_en   = (state == S_P2_COMPUTE);
-            sram_wr_addr = r_dst_base + r_idx;
-            sram_wr_data = norm_result;
+    // Write port registered: issued in S_P2_COMPUTE (low byte / INT8 byte)
+    // and S_P2_WRITE_HI (FP16 high byte), on the SRAM in the next cycle.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_wr_en   <= 1'b0;
+            sram_wr_addr <= '0;
+            sram_wr_data <= '0;
         end else begin
-            // FP16 path: write 2 bytes per element (little-endian)
-            if (state == S_P2_COMPUTE) begin
-                sram_wr_en   = 1'b1;
-                sram_wr_addr = r_dst_base + {r_idx[14:0], 1'b0};      // low byte
-                sram_wr_data = fp16_norm_result[7:0];
+            sram_wr_en <= 1'b0;
+            if (r_dtype == 2'd0) begin
+                if (state == S_P2_SCALE2) begin
+                    sram_wr_en   <= 1'b1;
+                    sram_wr_addr <= r_dst_base + r_idx;
+                    sram_wr_data <= norm_result;
+                end
+            end else if (state == S_P2_SCALE2) begin
+                sram_wr_en   <= 1'b1;
+                sram_wr_addr <= r_dst_base + {r_idx[14:0], 1'b0};      // low byte
+                sram_wr_data <= fp16_add(r_fp16_gamma_q, fp16_beta_val);   // same value as r_fp16_wr_val
             end else if (state == S_P2_WRITE_HI) begin
-                sram_wr_en   = 1'b1;
-                sram_wr_addr = r_dst_base + {r_idx[14:0], 1'b0} + 16'd1;  // high byte
-                sram_wr_data = r_fp16_wr_val[15:8];
+                sram_wr_en   <= 1'b1;
+                sram_wr_addr <= r_dst_base + {r_idx[14:0], 1'b0} + 16'd1;  // high byte
+                sram_wr_data <= r_fp16_wr_val[15:8];
             end
         end
     end

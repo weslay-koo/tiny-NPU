@@ -53,7 +53,7 @@ module vec_engine (
     localparam logic [1:0] OP_CLAMP       = 2'd3;
 
     // FSM states
-    typedef enum logic [2:0] {S_IDLE, S_READ, S_WAIT, S_PROCESS, S_DONE} state_t;
+    typedef enum logic [2:0] {S_IDLE, S_READ, S_WAIT, S_WAIT2, S_PROCESS, S_RESULT, S_WRITE, S_DONE} state_t;
     state_t state, state_nxt;
 
     // Registers
@@ -84,9 +84,12 @@ module vec_engine (
         state_nxt = state;
         case (state)
             S_IDLE:    if (cmd_valid) state_nxt = S_READ;
-            S_READ:    state_nxt = S_WAIT;
-            S_WAIT:    state_nxt = S_PROCESS;
-            S_PROCESS: begin
+            S_READ:    state_nxt = S_WAIT;     // request on the SRAM
+            S_WAIT:    state_nxt = S_WAIT2;    // data valid next cycle
+            S_WAIT2:   state_nxt = S_PROCESS;  // compute the result (one multiply)
+            S_PROCESS: state_nxt = S_RESULT;    // issue the write from the registered result
+            S_RESULT:  state_nxt = S_WRITE;     // write on the SRAM next cycle
+            S_WRITE: begin
                 if (r_copy2d)
                     state_nxt = copy2d_last ? S_DONE : S_READ;
                 else
@@ -138,7 +141,7 @@ module vec_engine (
             r_idx <= '0;
         else if (state == S_IDLE && cmd_valid)
             r_idx <= '0;
-        else if (state == S_PROCESS && state_nxt == S_READ && !r_copy2d)
+        else if (state == S_WRITE && state_nxt == S_READ && !r_copy2d)
             r_idx <= r_idx + 16'd1;
 
     // ----------------------------------------------------------------
@@ -151,7 +154,7 @@ module vec_engine (
         end else if (state == S_IDLE && cmd_valid) begin
             r_row_idx <= '0;
             r_col_idx <= '0;
-        end else if (state == S_PROCESS && state_nxt == S_READ && r_copy2d) begin
+        end else if (state == S_WRITE && state_nxt == S_READ && r_copy2d) begin
             if (r_col_idx == r_cols - 16'd1) begin
                 r_col_idx <= '0;
                 r_row_idx <= r_row_idx + 16'd1;
@@ -165,7 +168,7 @@ module vec_engine (
     // Latch read data (available one cycle after read enable)
     // ----------------------------------------------------------------
     always_ff @(posedge clk) begin
-        if (state == S_WAIT) begin
+        if (state == S_WAIT2) begin
             p_src0 <= signed'(sram_rd0_data);
             p_src1 <= signed'(sram_rd1_data);
         end
@@ -174,14 +177,8 @@ module vec_engine (
     // ----------------------------------------------------------------
     // SRAM read addresses - issued during S_READ
     // ----------------------------------------------------------------
-    assign sram_rd0_en   = (state == S_READ);
-    assign sram_rd0_addr = r_copy2d ? (r_src0_base + r_row_idx * r_src_stride + r_col_idx)
-                                    : (r_src0_base + r_idx);
-    assign sram_rd1_en   = (state == S_READ) && !r_copy2d && (r_opcode == OP_ADD || r_opcode == OP_MUL);
-    assign sram_rd1_addr = r_src1_base + r_idx;
-
     // ----------------------------------------------------------------
-    // ALU - combinational result, written during S_PROCESS
+    // ALU - combinational result, issued into the write register in S_PROCESS
     // ----------------------------------------------------------------
     logic signed [15:0] add_res;
     logic signed [15:0] mul_raw;
@@ -189,11 +186,12 @@ module vec_engine (
     logic signed [15:0] scale_shifted;
     logic signed [15:0] mul_round;
     logic signed [7:0]  result;
+    logic signed [7:0]  r_result_q;   // ALU result registered before the write issue
 
     always_comb begin
         // Widen for intermediate precision
         add_res       = 16'(signed'(p_src0)) + 16'(signed'(p_src1));
-        mul_raw       = 16'(p_src0) * 16'(p_src1);
+        mul_raw       = 16'(signed'(p_src0)) * 16'(signed'(p_src1));
         scale_raw     = 32'(signed'(p_src0)) * 32'(signed'({1'b0, r_scale}));
         scale_shifted = 16'(scale_raw >>> r_shift);
 
@@ -223,13 +221,46 @@ module vec_engine (
         endcase
     end
 
-    // ----------------------------------------------------------------
-    // SRAM write - during S_PROCESS
-    // ----------------------------------------------------------------
-    assign sram_wr_en   = (state == S_PROCESS);
-    assign sram_wr_addr = r_copy2d ? (r_dst_base + r_row_idx * r_dst_stride + r_col_idx)
-                                   : (r_dst_base + r_idx);
-    assign sram_wr_data = r_copy2d ? p_src0[DATA_W-1:0] : result;
+    // The ALU result is registered in S_PROCESS so that the multiply / shift /
+    // clamp cone never feeds the port registers directly.
+    always_ff @(posedge clk) begin
+        if (state == S_PROCESS)
+            r_result_q <= result;
+    end
+
+    // SRAM port outputs are registered: reads are issued in S_READ and are
+    // on the SRAM in S_WAIT (data valid in S_WAIT2); the write is issued in
+    // S_RESULT from the registered result and is on the SRAM in S_WRITE.  No
+    // engine logic (stride multiplies, result adder) sits on the shared SRAM
+    // port pins.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_rd0_en   <= 1'b0;
+            sram_rd0_addr <= '0;
+            sram_rd1_en   <= 1'b0;
+            sram_rd1_addr <= '0;
+            sram_wr_en    <= 1'b0;
+            sram_wr_addr  <= '0;
+            sram_wr_data  <= '0;
+        end else begin
+            sram_rd0_en <= 1'b0;
+            sram_rd1_en <= 1'b0;
+            sram_wr_en  <= 1'b0;
+            if (state == S_READ) begin
+                sram_rd0_en   <= 1'b1;
+                sram_rd0_addr <= r_copy2d ? (r_src0_base + r_row_idx * r_src_stride + r_col_idx)
+                                          : (r_src0_base + r_idx);
+                sram_rd1_en   <= !r_copy2d && (r_opcode == OP_ADD || r_opcode == OP_MUL);
+                sram_rd1_addr <= r_src1_base + r_idx;
+            end
+            if (state == S_RESULT) begin
+                sram_wr_en   <= 1'b1;
+                sram_wr_addr <= r_copy2d ? (r_dst_base + r_row_idx * r_dst_stride + r_col_idx)
+                                         : (r_dst_base + r_idx);
+                sram_wr_data <= r_copy2d ? p_src0[DATA_W-1:0] : r_result_q;
+            end
+        end
+    end
 
     // ----------------------------------------------------------------
     // Handshake and status

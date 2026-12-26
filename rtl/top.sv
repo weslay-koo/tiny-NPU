@@ -171,6 +171,34 @@ module top
 
     // Engine status
     logic gemm_done, softmax_done, layernorm_done, gelu_done, vec_done;
+    // legacy engine commands from ucode_decode (TNP-016 phase 1)
+    logic [15:0] softmax_cmd_src0, softmax_cmd_dst, softmax_cmd_len;
+    logic [7:0]  softmax_cmd_flags;
+    logic [15:0] layernorm_cmd_src0, layernorm_cmd_dst, layernorm_cmd_len;
+    logic [7:0]  layernorm_cmd_flags;
+    logic [15:0] gelu_cmd_src0, gelu_cmd_dst, gelu_cmd_len;
+    logic [7:0]  gelu_cmd_flags;
+    logic [15:0] vec_cmd_src0, vec_cmd_src1, vec_cmd_dst, vec_cmd_len, vec_cmd_imm;
+    logic [7:0]  vec_cmd_flags;
+    logic        silu_mode;
+    // legacy engine ports / status
+    logic        ln_busy, ln_done, ln_rd0_en, ln_rd1_en, ln_wr_en;
+    logic [15:0] ln_rd0_addr, ln_rd1_addr, ln_wr_addr;
+    logic [7:0]  ln_wr_data;
+    logic        ge_busy, ge_done, ge_rd_en, ge_wr_en;
+    logic [15:0] ge_rd_addr, ge_wr_addr;
+    logic [7:0]  ge_wr_data;
+    logic        ve_busy, ve_done, ve_rd0_en, ve_rd1_en, ve_wr_en;
+    logic [15:0] ve_rd0_addr, ve_rd1_addr, ve_wr_addr;
+    logic [7:0]  ve_wr_data;
+    logic [7:0]  ln_rd1_data, ve_rd1_data;
+    logic        dma_cp_done;          // SRAM0 -> SRAM1 copy finished (legacy DMA done)
+    logic        dma_ld_to_sram1;     // current legacy load writes SRAM1 (flags[7])
+    logic        dma_cp_rd_en_q;       // copy FSM: registered SRAM0 read (on the SRAM in CP_DATA)
+    logic [15:0] dma_cp_rd_addr_q;
+    logic        dma_cp_wr_en;        // copy FSM: SRAM1 write request (CP_DATA)
+    logic [15:0] dma_cp_addr;
+    logic        dma_cp_active;
     logic dma_rd_done, dma_wr_done;
     logic dma_rd_busy, dma_wr_busy;
 
@@ -214,7 +242,7 @@ module top
     assign engine_done_vec[2] = layernorm_done;
     assign engine_done_vec[3] = gelu_done;
     assign engine_done_vec[4] = vec_done;
-    assign engine_done_vec[5] = dma_rd_done | dma_wr_done;
+    assign engine_done_vec[5] = dma_rd_done | dma_wr_done | dma_cp_done;
 
     // In graph mode, legacy pipeline is idle; graph_top drives done/busy/error
     // In legacy mode, legacy pipeline is active
@@ -453,9 +481,15 @@ module top
     // (instruction order is preserved) instead of running both at once.
     localparam logic [NUM_ENGINES-1:0] SRAM_USER_GEMM_BIT = NUM_ENGINES'(1) << ENG_GEMM;
     localparam logic [NUM_ENGINES-1:0] SRAM_USER_DMA_BIT  = NUM_ENGINES'(1) << ENG_DMA;
+    // Engines that use the shared SRAM0 (and SRAM1) ports: GEMM, DMA,
+    // softmax, layernorm, gelu, vec.  While one of them is busy no other one
+    // may be issued (legacy programs also place BARRIERs between engines).
+    localparam logic [NUM_ENGINES-1:0] SRAM_USER_BITS = NUM_ENGINES'(1) << ENG_GEMM | NUM_ENGINES'(1) << ENG_DMA
+                                             | NUM_ENGINES'(1) << ENG_SOFTMAX | NUM_ENGINES'(1) << ENG_LAYERNORM
+                                             | NUM_ENGINES'(1) << ENG_GELU | NUM_ENGINES'(1) << ENG_VEC;
+    wire sram_user_busy = |(engine_busy & SRAM_USER_BITS);
     wire [NUM_ENGINES-1:0] can_issue_dec = can_issue
-        & ~(engine_busy[ENG_DMA]  ? SRAM_USER_GEMM_BIT : '0)
-        & ~(engine_busy[ENG_GEMM] ? SRAM_USER_DMA_BIT  : '0);
+        & ~(sram_user_busy ? (SRAM_USER_BITS & ~engine_busy) : '0);
     // Pad can_issue to 8 bits: engines 6,7 not present, mark always free
     assign can_issue_8 = {2'b11, can_issue_dec};
 
@@ -479,30 +513,30 @@ module top
         .gemm_cmd_flags     (dec_gemm_flags),
         // Softmax
         .softmax_cmd_valid  (softmax_cmd_valid),
-        .softmax_cmd_src0   (),
-        .softmax_cmd_dst    (),
-        .softmax_cmd_len    (),
-        .softmax_cmd_flags  (),
+        .softmax_cmd_src0   (softmax_cmd_src0),
+        .softmax_cmd_dst    (softmax_cmd_dst),
+        .softmax_cmd_len    (softmax_cmd_len),
+        .softmax_cmd_flags  (softmax_cmd_flags),
         // LayerNorm
         .layernorm_cmd_valid(layernorm_cmd_valid),
-        .layernorm_cmd_src0 (),
-        .layernorm_cmd_dst  (),
-        .layernorm_cmd_len  (),
-        .layernorm_cmd_flags(),
+        .layernorm_cmd_src0 (layernorm_cmd_src0),
+        .layernorm_cmd_dst  (layernorm_cmd_dst),
+        .layernorm_cmd_len  (layernorm_cmd_len),
+        .layernorm_cmd_flags(layernorm_cmd_flags),
         // GELU
         .gelu_cmd_valid     (gelu_cmd_valid),
-        .gelu_cmd_src0      (),
-        .gelu_cmd_dst       (),
-        .gelu_cmd_len       (),
-        .gelu_cmd_flags     (),
+        .gelu_cmd_src0      (gelu_cmd_src0),
+        .gelu_cmd_dst       (gelu_cmd_dst),
+        .gelu_cmd_len       (gelu_cmd_len),
+        .gelu_cmd_flags     (gelu_cmd_flags),
         // Vec
         .vec_cmd_valid      (vec_cmd_valid),
-        .vec_cmd_src0       (),
-        .vec_cmd_src1       (),
-        .vec_cmd_dst        (),
-        .vec_cmd_len        (),
-        .vec_cmd_flags      (),
-        .vec_cmd_imm        (),
+        .vec_cmd_src0       (vec_cmd_src0),
+        .vec_cmd_src1       (vec_cmd_src1),
+        .vec_cmd_dst        (vec_cmd_dst),
+        .vec_cmd_len        (vec_cmd_len),
+        .vec_cmd_flags      (vec_cmd_flags),
+        .vec_cmd_imm        (vec_cmd_imm),
         // DMA Read
         .dma_rd_cmd_valid   (dma_rd_cmd_valid),
         .dma_rd_cmd_src     (dec_dma_rd_src),
@@ -539,7 +573,7 @@ module top
         .rope_cmd_sin_base  (),
         .rope_cmd_cos_base  (),
         // SiLU mode (unused in full top)
-        .silu_mode          (),
+        .silu_mode          (silu_mode),
         // Barrier
         .barrier_trigger    (barrier_trigger),
         // Scoreboard issue
@@ -611,7 +645,11 @@ module top
     end
     wire gp_dma_load_pulse  = gp_dma_load  && !gp_dma_load_d;
     wire gp_dma_store_pulse = gp_dma_store && !gp_dma_store_d;
-    wire dma_ld_cmd_valid = graph_mode ? gp_dma_load_pulse  : dma_rd_cmd_valid;
+    // Legacy DMA_LOAD targets: flags[7] = 1 selects SRAM1 as the destination
+    // (HBM -> SRAM1); flags[7] = 1 together with flags[2:0] = 3'b111 is the
+    // SRAM0 -> SRAM1 block copy (no AXI transaction, handled by the copy FSM).
+    wire legacy_dma_cp    = !graph_mode && dma_rd_cmd_valid && dec_dma_rd_flags[7] && (dec_dma_rd_flags[2:0] == 3'b111);
+    wire dma_ld_cmd_valid = graph_mode ? gp_dma_load_pulse  : (dma_rd_cmd_valid && !legacy_dma_cp);
     wire [15:0] dma_ld_cmd_dst = graph_mode ? gp_dma_sram_addr : dec_dma_rd_dst;
     wire [15:0] dma_ld_cmd_len = graph_mode ? gp_dma_length   : dec_dma_rd_len;
     wire dma_st_cmd_valid = graph_mode ? gp_dma_store_pulse : dma_wr_cmd_valid;
@@ -629,7 +667,7 @@ module top
                 dma_rd_int_cmd_addr  = gp_dma_ddr_addr;
                 dma_rd_int_cmd_len   = {8'b0, gp_dma_length};
             end else begin
-                dma_rd_int_cmd_valid = dma_rd_cmd_valid;
+                dma_rd_int_cmd_valid = dma_rd_cmd_valid && !legacy_dma_cp;   // copy: no AXI read
                 case (dec_dma_rd_flags[2:0])
                     3'd0:    dma_rd_int_cmd_addr = reg_ddr_base_act + {16'b0, dec_dma_rd_src};
                     3'd1:    dma_rd_int_cmd_addr = reg_ddr_base_wgt + {16'b0, dec_dma_rd_src};
@@ -724,6 +762,7 @@ module top
             dma_ld_cnt    <= '0;
             dma_ld_beats  <= '0;
             dma_ld_b      <= '0;
+            dma_ld_to_sram1 <= 1'b0;
         end else if (dma_ld_cmd_valid) begin
             // New command (the read engine accepts it in the same cycle)
             dma_ld_active <= (dma_ld_cmd_len != 16'd0);
@@ -733,6 +772,7 @@ module top
             dma_ld_beats  <= '0;
             dma_ld_b      <= '0;
             dma_ld_nb_q   <= dma_ld_nb_of({8'b0, dma_ld_cmd_len}, 24'd0);   // new length, not the old register
+            dma_ld_to_sram1 <= !graph_mode && dec_dma_rd_flags[7];
         end else if (dma_ld_beat) begin
             // One SRAM byte per cycle.  The write of the last byte is
             // requested in the handshake cycle and commits at the next clock
@@ -960,30 +1000,49 @@ module top
                               ({8{ca_wr_en}} & ca_wr_data);
     // The debug port must only be used while STATUS.busy is clear and no
     // engine is accessing the SRAM.
-    assign dbg_ok = ~gm_busy & ~dma_ld_active & (dma_st_state == DD_IDLE) & ~graph_mode & ~eng_wr_en & ~eng_rd_en;
-    wire        gemm_sram_rd_en   = gp_ew_rd_en | gm_rd_en | eng_rd_en | dma_st_rd_en_q | gemm_dbg_rd;
+    // Legacy (ucode) engines share SRAM0: layernorm.rd0, gelu.rd, vec.rd0 and
+    // the SRAM0 -> SRAM1 copy read; layernorm / gelu / vec write.  The legacy
+    // programs separate engines with BARRIER and the scoreboard serialises
+    // commands, so the users are mutually exclusive and an OR tree is enough.
+    wire        legacy_rd_en   = ln_rd0_en | ge_rd_en | ve_rd0_en | dma_cp_rd_en_q;
+    wire [15:0] legacy_rd_addr = ({16{ln_rd0_en}}      & ln_rd0_addr)  | ({16{ge_rd_en}} & ge_rd_addr) |
+                                 ({16{ve_rd0_en}}      & ve_rd0_addr)  | ({16{dma_cp_rd_en_q}} & dma_cp_rd_addr_q);
+    wire        legacy_wr_en   = ln_wr_en | ge_wr_en | ve_wr_en;
+    wire [15:0] legacy_wr_addr = ({16{ln_wr_en}} & ln_wr_addr) | ({16{ge_wr_en}} & ge_wr_addr) | ({16{ve_wr_en}} & ve_wr_addr);
+    wire [7:0]  legacy_wr_data = ({8{ln_wr_en}} & ln_wr_data) | ({8{ge_wr_en}} & ge_wr_data) | ({8{ve_wr_en}} & ve_wr_data);
+    // a legacy HBM -> SRAM1 load must not write SRAM0
+    wire        dma_ld_wr_sram0 = dma_ld_wr_req & ~dma_ld_to_sram1;
+    assign dbg_ok = ~gm_busy & ~dma_ld_active & (dma_st_state == DD_IDLE) & ~graph_mode & ~eng_wr_en & ~eng_rd_en
+                    & ~legacy_rd_en & ~legacy_wr_en & ~dma_cp_active;
+    wire        gemm_sram_rd_en   = gp_ew_rd_en | gm_rd_en | eng_rd_en | legacy_rd_en | dma_st_rd_en_q | gemm_dbg_rd;
     wire [15:0] gemm_sram_rd_addr = gp_ew_rd_en     ? gp_ew_rd_addr
                                   : gm_rd_en       ? gm_rd_addr
                                   : eng_rd_en      ? eng_rd_addr
+                                  : legacy_rd_en   ? legacy_rd_addr
                                   : dma_st_rd_en_q ? dma_st_rd_addr_q
                                   :                 gemm_saddr;
-    wire        gemm_sram_wr_en   = gp_ew_wr_en | gm_wr_en | eng_wr_en | dma_ld_wr_req | gemm_dbg_wr;
+    wire        gemm_sram_wr_en   = gp_ew_wr_en | gm_wr_en | eng_wr_en | legacy_wr_en | dma_ld_wr_sram0 | gemm_dbg_wr;
     wire [15:0] gemm_sram_wr_addr = gp_ew_wr_en     ? gp_ew_wr_addr
                                   : gm_wr_en       ? gm_wr_addr
                                   : eng_wr_en      ? eng_wr_addr
-                                  : dma_ld_wr_req ? dma_ld_wr_addr
+                                  : legacy_wr_en   ? legacy_wr_addr
+                                  : dma_ld_wr_sram0 ? dma_ld_wr_addr
                                   :                 gemm_saddr;
     wire [7:0]  gemm_sram_wr_data = gp_ew_wr_en     ? gp_ew_wr_data
                                   : gm_wr_en       ? gm_wr_data
                                   : eng_wr_en      ? eng_wr_data
-                                  : dma_ld_wr_req ? dma_ld_wr_data
+                                  : legacy_wr_en   ? legacy_wr_data
+                                  : dma_ld_wr_sram0 ? dma_ld_wr_data
                                   :                 gemm_sdata;
     // Write port register stage: the DMA byte mux and the debug data register
     // end at a flip-flop instead of the SRAM data pin.  A write requested in
     // cycle T is committed at the end of cycle T.
-    logic       sram_we_q;
-    logic [15:0] sram_addr_q;
-    logic [7:0]  sram_din_q;
+    // No clock gating on the write register stage: the BRAM write enable is
+    // driven by the register itself, not by a BUFGCE whose enable logic sits
+    // on the engine write-enable cones.
+    (* gated_clock = "false" *) logic       sram_we_q;
+    (* gated_clock = "false" *) logic [15:0] sram_addr_q;
+    (* gated_clock = "false" *) logic [7:0]  sram_din_q;
     always_ff @(posedge clk or negedge rst_int_n) begin
         if (!rst_int_n) begin
             sram_we_q   <= 1'b0;
@@ -1053,7 +1112,7 @@ module top
         .cmd_N          (graph_mode ? gp_gm_n    : dec_gemm_n),
         .cmd_K          (graph_mode ? gp_gm_k    : dec_gemm_k),
         .cmd_flags      (graph_mode ? gp_gm_flags : dec_gemm_flags),
-        .cmd_imm        (graph_mode ? gp_gm_imm   : 16'd0),   // legacy: requantization is off
+        .cmd_imm        (graph_mode ? gp_gm_imm   : decoded_instr.imm),   // legacy: requant shift/scale from the instruction
         .cmd_dtype      (1'b0),        // INT8 only: see the note next to graph_dtype_err
         .sram_rd_en     (gm_rd_en),
         .sram_rd_addr   (gm_rd_addr),
@@ -1545,16 +1604,18 @@ module top
     softmax_engine u_softmax (
         .clk             (clk),
         .rst_n           (rst_eng),
-        .cmd_valid       (gp_sm_valid),
+        // graph mode: dispatcher command; legacy (ucode) mode: OP_SOFTMAX
+        // with scale = imm (0 means 1.0), causal limit = K, one row, INT8
+        .cmd_valid       (graph_mode ? gp_sm_valid : softmax_cmd_valid),
         .cmd_ready       (),
-        .length          (gp_sm_length),
-        .src_base        (gp_sm_src_base),
-        .dst_base        (gp_sm_dst_base),
-        .scale_factor    (gp_sm_scale_factor),
-        .causal_mask_en  (gp_sm_causal_mask_en),
-        .causal_limit    (gp_sm_causal_limit),
-        .rows            (gp_sm_rows),
-        .cmd_dtype       (gp_sm_dtype[1:0]),
+        .length          (graph_mode ? gp_sm_length   : softmax_cmd_len),
+        .src_base        (graph_mode ? gp_sm_src_base : softmax_cmd_src0),
+        .dst_base        (graph_mode ? gp_sm_dst_base : softmax_cmd_dst),
+        .scale_factor    (graph_mode ? gp_sm_scale_factor : decoded_instr.imm),
+        .causal_mask_en  (graph_mode ? gp_sm_causal_mask_en : softmax_cmd_flags[4]),
+        .causal_limit    (graph_mode ? gp_sm_causal_limit : decoded_instr.K),
+        .rows            (graph_mode ? gp_sm_rows : 16'd1),
+        .cmd_dtype       (graph_mode ? gp_sm_dtype[1:0] : 2'd0),
         .sram_rd_en      (sm_rd_en),
         .sram_rd_addr    (sm_rd_addr),
         .sram_rd_data    (gemm_sram_dout),
@@ -1803,103 +1864,189 @@ module top
     );
 
     // =========================================================================
-    // Engine stubs: placeholder done signals for engines not yet fully wired
-    // Full wiring requires SRAM arbitration (future enhancement)
     // =========================================================================
+    // Legacy (ucode) LLM engines, TNP-016 phase 1: softmax (shared with the
+    // graph dispatcher, see u_softmax), layernorm, GELU/SiLU and vec.
+    // Their SRAM port outputs are registered inside the engines (t52 style);
+    // the ports are merged into the shared SRAM0 ports with OR trees below.
+    // =========================================================================
+    assign softmax_done    = gp_sm_done;      // u_softmax.done (graph or legacy command)
+    assign layernorm_done  = ln_done;
+    assign gelu_done       = ge_done;
+    assign vec_done        = ve_done;
 
-    // Softmax engine done stub
-    logic softmax_busy_r;
-    logic [15:0] softmax_timer;
+    layernorm_engine u_layernorm (
+        .clk           (clk),
+        .rst_n         (rst_eng),
+        .cmd_valid     (layernorm_cmd_valid),
+        .cmd_ready     (),
+        .length        (layernorm_cmd_len),
+        .src_base      (layernorm_cmd_src0),
+        .dst_base      (layernorm_cmd_dst),
+        .gamma_base    (16'd0),                   // INT8 path uses unity gamma (engine)
+        .beta_base     (decoded_instr.src1_base), // beta in SRAM1 (rd1)
+        .cmd_dtype     (2'd0),
+        .sram_rd0_en   (ln_rd0_en),
+        .sram_rd0_addr (ln_rd0_addr),
+        .sram_rd0_data (gemm_sram_dout),
+        .sram_rd1_en   (ln_rd1_en),
+        .sram_rd1_addr (ln_rd1_addr),
+        .sram_rd1_data (ln_rd1_data),
+        .sram_wr_en    (ln_wr_en),
+        .sram_wr_addr  (ln_wr_addr),
+        .sram_wr_data  (ln_wr_data),
+        .busy          (ln_busy),
+        .done          (ln_done)
+    );
+
+    gelu_engine u_gelu (
+        .clk         (clk),
+        .rst_n       (rst_eng),
+        .cmd_valid   (gelu_cmd_valid),
+        .cmd_ready   (),
+        .length      (gelu_cmd_len),
+        .src_base    (gelu_cmd_src0),
+        .dst_base    (gelu_cmd_dst),
+        .silu_mode   (silu_mode),
+        .sram_rd_en  (ge_rd_en),
+        .sram_rd_addr(ge_rd_addr),
+        .sram_rd_data(gemm_sram_dout),
+        .sram_wr_en  (ge_wr_en),
+        .sram_wr_addr(ge_wr_addr),
+        .sram_wr_data(ge_wr_data),
+        .busy        (ge_busy),
+        .done        (ge_done)
+    );
+
+    vec_engine u_vec (
+        .clk         (clk),
+        .rst_n       (rst_eng),
+        .cmd_valid   (vec_cmd_valid),
+        .cmd_ready   (),
+        .opcode      (vec_cmd_flags[1:0]),
+        .length      (vec_cmd_len),
+        .src0_base   (vec_cmd_src0),
+        .src1_base   (vec_cmd_src1),
+        .dst_base    (vec_cmd_dst),
+        .scale       (vec_cmd_imm[7:0]),
+        .shift       (vec_cmd_imm[15:8]),
+        .copy2d_mode (vec_cmd_flags[2]),
+        .cmd_M       (decoded_instr.M),
+        .cmd_K       (decoded_instr.K),
+        .cmd_imm     (decoded_instr.imm),
+        .sram_rd0_en  (ve_rd0_en),
+        .sram_rd0_addr(ve_rd0_addr),
+        .sram_rd0_data(gemm_sram_dout),
+        .sram_rd1_en  (ve_rd1_en),
+        .sram_rd1_addr(ve_rd1_addr),
+        .sram_rd1_data(ve_rd1_data),
+        .sram_wr_en   (ve_wr_en),
+        .sram_wr_addr (ve_wr_addr),
+        .sram_wr_data (ve_wr_data),
+        .busy         (ve_busy),
+        .done         (ve_done)
+    );
+
+    // ------------------------------------------------------------------
+    // SRAM1: 32 KB x 8 parameter memory (beta / gamma / second operands /
+    // RoPE tables in a later phase).  Port A is read by layernorm.rd1 and
+    // vec.rd1 (only one legacy engine is active at a time); port B is
+    // written by a legacy DMA_LOAD with flags[7] = 1 (HBM -> SRAM1) or by
+    // the SRAM0 -> SRAM1 copy FSM (flags[7] = 1 and flags[2:0] = 7).
+    // ------------------------------------------------------------------
+    wire        sram1_rd_en   = ln_busy ? ln_rd1_en : (ve_busy ? ve_rd1_en : 1'b0);
+    wire [15:0] sram1_rd_addr = ve_busy ? ve_rd1_addr : ln_rd1_addr;
+    wire        sram1_din_sel_cp;
+    wire [15:0] sram1_wr_addr_nx;
+    wire [7:0]  sram1_wr_data_nx;
+    wire        sram1_wr_en_nx = (dma_ld_wr_req & dma_ld_to_sram1) | dma_cp_wr_en;
+    assign sram1_din_sel_cp  = dma_cp_wr_en;
+    assign sram1_wr_addr_nx  = sram1_din_sel_cp ? dma_cp_addr : dma_ld_wr_addr;
+    assign sram1_wr_data_nx  = sram1_din_sel_cp ? gemm_sram_dout : dma_ld_wr_data;
+    logic       sram1_we_q;
+    logic [14:0] sram1_addr_q;
+    logic [7:0] sram1_din_q;
     always_ff @(posedge clk or negedge rst_int_n) begin
         if (!rst_int_n) begin
-            softmax_busy_r <= 1'b0;
-            softmax_timer  <= '0;
-            softmax_done   <= 1'b0;
+            sram1_we_q   <= 1'b0;
+            sram1_addr_q <= '0;
+            sram1_din_q  <= '0;
         end else begin
-            softmax_done <= 1'b0;
-            if (softmax_cmd_valid && !softmax_busy_r) begin
-                softmax_busy_r <= 1'b1;
-                softmax_timer  <= 16'd10;
-            end else if (softmax_busy_r) begin
-                if (softmax_timer == 0) begin
-                    softmax_busy_r <= 1'b0;
-                    softmax_done   <= 1'b1;
-                end else begin
-                    softmax_timer <= softmax_timer - 1;
-                end
-            end
+            sram1_we_q   <= sram1_wr_en_nx;
+            sram1_addr_q <= sram1_wr_addr_nx[14:0];
+            sram1_din_q  <= sram1_wr_data_nx;
         end
     end
+    logic [7:0] sram1_dout;
+    sram_dp #(.DEPTH(32768), .WIDTH(8)) u_sram1 (
+        .clk    (clk),
+        .en_a   (sram1_rd_en),
+        .we_a   (1'b0),
+        .addr_a (sram1_rd_addr[14:0]),
+        .din_a  (8'd0),
+        .dout_a (sram1_dout),
+        .en_b   (sram1_we_q),
+        .we_b   (sram1_we_q),
+        .addr_b (sram1_addr_q),
+        .din_b  (sram1_din_q),
+        .dout_b ()
+    );
+    assign ln_rd1_data = sram1_dout;
+    assign ve_rd1_data = sram1_dout;
 
-    // LayerNorm engine done stub
-    logic layernorm_busy_r;
-    logic [15:0] layernorm_timer;
+    // ------------------------------------------------------------------
+    // SRAM0 -> SRAM1 copy FSM (legacy DMA_LOAD with flags[7] = 1 and
+    // flags[2:0] = 3'b111; no AXI transaction).  src0 = SRAM0 byte address,
+    // dst = SRAM1 byte address, N = byte count.  Three cycles per byte: the
+    // read is issued in CP_READ (registered, on SRAM0 in CP_DATA, byte valid
+    // in CP_WRITE), the byte is written to SRAM1 from CP_WRITE (registered,
+    // on the SRAM in the next cycle).  Completion pulses dma_cp_done into
+    // engine_done_vec[5].
+    // ------------------------------------------------------------------
+    typedef enum logic [1:0] {CP_IDLE, CP_READ, CP_DATA, CP_WRITE} cp_state_t;
+    cp_state_t  cp_state;
+    logic [15:0] cp_src, cp_dst, cp_cnt, cp_len;
+    assign dma_cp_active = (cp_state != CP_IDLE);
+    assign dma_cp_wr_en  = (cp_state == CP_WRITE);
+    assign dma_cp_addr   = cp_dst + cp_cnt;
     always_ff @(posedge clk or negedge rst_int_n) begin
         if (!rst_int_n) begin
-            layernorm_busy_r <= 1'b0;
-            layernorm_timer  <= '0;
-            layernorm_done   <= 1'b0;
+            cp_state       <= CP_IDLE;
+            dma_cp_rd_en_q <= 1'b0;
+            dma_cp_rd_addr_q <= '0;
+            dma_cp_done    <= 1'b0;
+            cp_src <= '0; cp_dst <= '0; cp_cnt <= '0; cp_len <= '0;
         end else begin
-            layernorm_done <= 1'b0;
-            if (layernorm_cmd_valid && !layernorm_busy_r) begin
-                layernorm_busy_r <= 1'b1;
-                layernorm_timer  <= 16'd10;
-            end else if (layernorm_busy_r) begin
-                if (layernorm_timer == 0) begin
-                    layernorm_busy_r <= 1'b0;
-                    layernorm_done   <= 1'b1;
-                end else begin
-                    layernorm_timer <= layernorm_timer - 1;
+            dma_cp_done    <= 1'b0;
+            dma_cp_rd_en_q <= 1'b0;
+            case (cp_state)
+                CP_IDLE: if (legacy_dma_cp) begin
+                    cp_src <= dec_dma_rd_src;
+                    cp_dst <= dec_dma_rd_dst;
+                    cp_cnt <= 16'd0;
+                    cp_len <= dec_dma_rd_len;
+                    cp_state <= (dec_dma_rd_len == 16'd0) ? CP_IDLE : CP_READ;
+                    if (dec_dma_rd_len == 16'd0) dma_cp_done <= 1'b1;
                 end
-            end
-        end
-    end
-
-    // GELU engine done stub
-    logic gelu_busy_r;
-    logic [15:0] gelu_timer;
-    always_ff @(posedge clk or negedge rst_int_n) begin
-        if (!rst_int_n) begin
-            gelu_busy_r <= 1'b0;
-            gelu_timer  <= '0;
-            gelu_done   <= 1'b0;
-        end else begin
-            gelu_done <= 1'b0;
-            if (gelu_cmd_valid && !gelu_busy_r) begin
-                gelu_busy_r <= 1'b1;
-                gelu_timer  <= 16'd5;
-            end else if (gelu_busy_r) begin
-                if (gelu_timer == 0) begin
-                    gelu_busy_r <= 1'b0;
-                    gelu_done   <= 1'b1;
-                end else begin
-                    gelu_timer <= gelu_timer - 1;
+                CP_READ: begin
+                    dma_cp_rd_en_q   <= 1'b1;              // request on SRAM0 in CP_DATA
+                    dma_cp_rd_addr_q <= cp_src + cp_cnt;
+                    cp_state <= CP_DATA;
                 end
-            end
-        end
-    end
-
-    // Vec engine done stub
-    logic vec_busy_r;
-    logic [15:0] vec_timer;
-    always_ff @(posedge clk or negedge rst_int_n) begin
-        if (!rst_int_n) begin
-            vec_busy_r <= 1'b0;
-            vec_timer  <= '0;
-            vec_done   <= 1'b0;
-        end else begin
-            vec_done <= 1'b0;
-            if (vec_cmd_valid && !vec_busy_r) begin
-                vec_busy_r <= 1'b1;
-                vec_timer  <= 16'd5;
-            end else if (vec_busy_r) begin
-                if (vec_timer == 0) begin
-                    vec_busy_r <= 1'b0;
-                    vec_done   <= 1'b1;
-                end else begin
-                    vec_timer <= vec_timer - 1;
+                CP_DATA:
+                    cp_state <= CP_WRITE;                 // SRAM0 byte valid in CP_WRITE
+                CP_WRITE: begin
+                    // the byte is in gemm_sram_dout now; the SRAM1 write registers latch it
+                    if (cp_cnt == cp_len - 16'd1) begin
+                        cp_state    <= CP_IDLE;
+                        dma_cp_done <= 1'b1;
+                    end else begin
+                        cp_cnt   <= cp_cnt + 16'd1;
+                        cp_state <= CP_READ;
+                    end
                 end
-            end
+                default: cp_state <= CP_IDLE;
+            endcase
         end
     end
 

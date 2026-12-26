@@ -248,6 +248,18 @@ In **Graph Mode**, SRAM0 is allocated dynamically by the ONNX compiler with a fi
 
 **SRAM1 (8KB)** - Auxiliary storage for LayerNorm beta parameters and residual connections (LLM Mode only). Separated from SRAM0 because the vec engine needs to read from both SRAM0 and SRAM1 simultaneously for residual adds.
 
+On the U280 build (`rtl/top.sv`, TNP-016 phase 1) SRAM1 is **32 KB** (`u_sram1`, byte addresses 0x0000-0x7FFF). It is read by
+layernorm's second port (beta) and by vec's second port (src1). It is loaded by the legacy `DMA_LOAD` instruction:
+
+- `flags[7] = 1` selects SRAM1 as the destination of a `DMA_LOAD` (HBM -> SRAM1). `flags[2:0]` still selects the HBM base
+  (0 = ACT, 1 = WGT, 2 = KV, 4 = UCODE), `flags[6:3]` is the AXI tag, `src0` is the HBM offset, `dst` is the SRAM1 byte
+  address and `N` is the byte count. No new register is needed.
+- `flags[7] = 1` together with `flags[2:0] = 7` is the **SRAM0 -> SRAM1 block copy**: no AXI transaction is issued,
+  `src0` is the SRAM0 byte address, `dst` is the SRAM1 byte address and `N` is the byte count. The copy completes with the
+  legacy DMA done, so a following instruction sees the data.
+- In legacy (ucode) mode the GEMM instruction's `imm` is passed to the engine unchanged (`imm[7:0]` = requant scale,
+  `imm[15:8]` = requant shift, used when `flags[2]` is set); previously it was fixed at 0.
+
 ### External Memory (DDR)
 
 **LLM Mode**: Weights for all layers are stored in external DDR memory and loaded one block at a time via DMA. The weight file (`weights.bin`) is ~226KB.
