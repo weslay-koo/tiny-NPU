@@ -51,12 +51,19 @@ module rope_engine (
     // ----------------------------------------------------------------
     // FSM States
     // ----------------------------------------------------------------
-    typedef enum logic [2:0] {
+    typedef enum logic [3:0] {
         S_IDLE,
-        S_RD_EVEN,    // Read q[row, 2i] from SRAM0, cos[pos, i] from SRAM1
-        S_RD_ODD,     // Read q[row, 2i+1] from SRAM0, sin[pos, i] from SRAM1
-        S_WR_EVEN,    // Compute and write q_rot[2i]
-        S_WR_ODD,     // Compute and write q_rot[2i+1], advance
+        S_RD_EVEN,    // Issue the reads of q[row, 2i] (SRAM0) and cos[pos, i] (SRAM1)
+        S_RD_EVEN_W,  // Requests on the SRAMs
+        S_RD_EVEN_D,  // Even value and cos valid, latch them
+        S_RD_ODD,     // Issue the reads of q[row, 2i+1] (SRAM0) and sin[pos, i] (SRAM1)
+        S_RD_ODD_W,   // Requests on the SRAMs
+        S_RD_ODD_D,   // Odd value and sin valid, latch them
+        S_ROT,        // Rotation products (two multiplies), registered
+        S_WR_EVEN,    // Issue the write of q_rot[2i]
+        S_WR_EVEN_W,  // Even write on the SRAM
+        S_WR_ODD,     // Issue the write of q_rot[2i+1]
+        S_WR_ODD_W,   // Odd write on the SRAM, advance
         S_DONE
     } state_t;
 
@@ -102,10 +109,17 @@ module rope_engine (
         state_nxt = state;
         case (state)
             S_IDLE:     if (cmd_valid) state_nxt = S_RD_EVEN;
-            S_RD_EVEN:  state_nxt = S_RD_ODD;
-            S_RD_ODD:   state_nxt = S_WR_EVEN;
-            S_WR_EVEN:  state_nxt = S_WR_ODD;
-            S_WR_ODD: begin
+            S_RD_EVEN:    state_nxt = S_RD_EVEN_W;
+            S_RD_EVEN_W:  state_nxt = S_RD_EVEN_D;
+            S_RD_EVEN_D:  state_nxt = S_RD_ODD;
+            S_RD_ODD:     state_nxt = S_RD_ODD_W;
+            S_RD_ODD_W:   state_nxt = S_RD_ODD_D;
+            S_RD_ODD_D:   state_nxt = S_ROT;
+            S_ROT:        state_nxt = S_WR_EVEN;
+            S_WR_EVEN:    state_nxt = S_WR_EVEN_W;
+            S_WR_EVEN_W:  state_nxt = S_WR_ODD;
+            S_WR_ODD:     state_nxt = S_WR_ODD_W;
+            S_WR_ODD_W: begin
                 if (last_pair && last_row)
                     state_nxt = S_DONE;
                 else
@@ -151,7 +165,7 @@ module rope_engine (
         end else if (state == S_IDLE && cmd_valid) begin
             r_row  <= '0;
             r_pair <= '0;
-        end else if (state == S_WR_ODD && state_nxt == S_RD_EVEN) begin
+        end else if (state == S_WR_ODD_W && state_nxt == S_RD_EVEN) begin
             if (last_pair) begin
                 r_pair <= '0;
                 r_row  <= r_row + 16'd1;
@@ -180,22 +194,45 @@ module rope_engine (
     // ----------------------------------------------------------------
     // SRAM read control
     // ----------------------------------------------------------------
-    always_comb begin
-        sram_rd0_en   = 1'b0;
-        sram_rd0_addr = '0;
-        sram_rd1_en   = 1'b0;
-        sram_rd1_addr = '0;
-
-        if (state == S_RD_EVEN) begin
-            sram_rd0_en   = 1'b1;
-            sram_rd0_addr = src_even_addr;
-            sram_rd1_en   = 1'b1;
-            sram_rd1_addr = cos_addr;
-        end else if (state == S_RD_ODD) begin
-            sram_rd0_en   = 1'b1;
-            sram_rd0_addr = src_odd_addr;
-            sram_rd1_en   = 1'b1;
-            sram_rd1_addr = sin_addr;
+    // SRAM port outputs are registered: reads are issued in the RD states
+    // and are on the SRAMs in the following wait state (data valid one cycle
+    // later, latched in the _D states); writes are issued in S_WR_EVEN /
+    // S_WR_ODD from the registered rotation results and are on the SRAM in
+    // the following state.  No engine logic sits on the shared SRAM pins.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_rd0_en   <= 1'b0;
+            sram_rd0_addr <= '0;
+            sram_rd1_en   <= 1'b0;
+            sram_rd1_addr <= '0;
+            sram_wr_en    <= 1'b0;
+            sram_wr_addr  <= '0;
+            sram_wr_data  <= '0;
+        end else begin
+            sram_rd0_en <= 1'b0;
+            sram_rd1_en <= 1'b0;
+            sram_wr_en  <= 1'b0;
+            if (state == S_RD_EVEN) begin
+                sram_rd0_en   <= 1'b1;
+                sram_rd0_addr <= src_even_addr;
+                sram_rd1_en   <= 1'b1;
+                sram_rd1_addr <= cos_addr;
+            end else if (state == S_RD_ODD) begin
+                sram_rd0_en   <= 1'b1;
+                sram_rd0_addr <= src_odd_addr;
+                sram_rd1_en   <= 1'b1;
+                sram_rd1_addr <= sin_addr;
+            end
+            // both writes use the rotation products registered in S_ROT
+            if (state == S_WR_EVEN) begin
+                sram_wr_en   <= 1'b1;
+                sram_wr_addr <= dst_even_addr;
+                sram_wr_data <= rot_even_clamp;
+            end else if (state == S_WR_ODD) begin
+                sram_wr_en   <= 1'b1;
+                sram_wr_addr <= dst_odd_addr;
+                sram_wr_data <= rot_odd_clamp;
+            end
         end
     end
 
@@ -203,12 +240,12 @@ module rope_engine (
     // Latch read values
     // ----------------------------------------------------------------
     always_ff @(posedge clk) begin
-        if (state == S_RD_ODD) begin
+        if (state == S_RD_EVEN_D) begin
             // By now SRAM0/SRAM1 data from RD_EVEN is available
             r_even_val <= signed'(sram_rd0_data);
             r_cos_val  <= signed'(sram_rd1_data);
         end
-        if (state == S_WR_EVEN) begin
+        if (state == S_RD_ODD_D) begin
             // By now SRAM0/SRAM1 data from RD_ODD is available
             r_odd_val <= signed'(sram_rd0_data);
             r_sin_val <= signed'(sram_rd1_data);
@@ -220,6 +257,17 @@ module rope_engine (
     // rot_even = (even*cos - odd*sin + 64) >> 7
     // rot_odd  = (even*sin + odd*cos + 64) >> 7
     // ----------------------------------------------------------------
+    // S_ROT: the two rotation products are computed from registered inputs and
+    // registered again; the clamps use the registered products
+    logic signed [15:0] r_rot_even_q;
+    logic signed [15:0] r_rot_odd_q;
+    always_ff @(posedge clk) begin
+        if (state == S_ROT) begin
+            r_rot_even_q <= rot_even;
+            r_rot_odd_q  <= rot_odd;
+        end
+    end
+
     always_comb begin
         rot_even = (16'(signed'(r_even_val)) * 16'(signed'(r_cos_val))
                   - 16'(signed'(r_odd_val))  * 16'(signed'(r_sin_val))
@@ -229,21 +277,18 @@ module rope_engine (
                   + 16'sd64) >>> 7;
 
         // Clamp to int8
-        if (rot_even > 16'sd127)       rot_even_clamp = 8'sd127;
-        else if (rot_even < -16'sd128) rot_even_clamp = -8'sd128;
-        else                           rot_even_clamp = rot_even[7:0];
+        if (r_rot_even_q > 16'sd127)       rot_even_clamp = 8'sd127;
+        else if (r_rot_even_q < -16'sd128) rot_even_clamp = -8'sd128;
+        else                           rot_even_clamp = r_rot_even_q[7:0];
 
-        if (rot_odd > 16'sd127)        rot_odd_clamp = 8'sd127;
-        else if (rot_odd < -16'sd128)  rot_odd_clamp = -8'sd128;
-        else                           rot_odd_clamp = rot_odd[7:0];
+        if (r_rot_odd_q > 16'sd127)        rot_odd_clamp = 8'sd127;
+        else if (r_rot_odd_q < -16'sd128)  rot_odd_clamp = -8'sd128;
+        else                           rot_odd_clamp = r_rot_odd_q[7:0];
     end
 
     // ----------------------------------------------------------------
     // SRAM write control
     // ----------------------------------------------------------------
-    assign sram_wr_en   = (state == S_WR_EVEN) || (state == S_WR_ODD);
-    assign sram_wr_addr = (state == S_WR_EVEN) ? dst_even_addr : dst_odd_addr;
-    assign sram_wr_data = (state == S_WR_EVEN) ? rot_even_clamp : rot_odd_clamp;
 
     // ----------------------------------------------------------------
     // Status and handshake

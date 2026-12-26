@@ -57,7 +57,7 @@ package npu_pkg;
     // =========================================================================
     // Engine IDs
     // =========================================================================
-    parameter int NUM_ENGINES = 6;
+    parameter int NUM_ENGINES = 8;   // TNP-017 phase 2a: + RMSNORM (6), ROPE (7)
 
     typedef enum logic [2:0] {
         ENG_GEMM      = 3'd0,

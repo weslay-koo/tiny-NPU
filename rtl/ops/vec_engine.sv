@@ -187,13 +187,13 @@ module vec_engine (
     logic signed [15:0] mul_round;
     logic signed [7:0]  result;
     logic signed [7:0]  r_result_q;   // ALU result registered before the write issue
+    logic [15:0]        r_wr_addr_q;  // write address (stride multiply) registered in S_PROCESS
 
     always_comb begin
         // Widen for intermediate precision
         add_res       = 16'(signed'(p_src0)) + 16'(signed'(p_src1));
         mul_raw       = 16'(signed'(p_src0)) * 16'(signed'(p_src1));
         scale_raw     = 32'(signed'(p_src0)) * 32'(signed'({1'b0, r_scale}));
-        scale_shifted = 16'(scale_raw >>> r_shift);
 
         // MUL requantize: >>7 with rounding
         mul_round = (mul_raw + 16'sd64) >>> 7;
@@ -209,11 +209,7 @@ module vec_engine (
                 else if (mul_round < -16'sd128) result = -8'sd128;
                 else                            result = mul_round[7:0];
             end
-            OP_SCALE_SHIFT: begin
-                if (scale_shifted > 16'sd127)       result = 8'sd127;
-                else if (scale_shifted < -16'sd128) result = -8'sd128;
-                else                                result = scale_shifted[7:0];
-            end
+            OP_SCALE_SHIFT: result = '0;   // handled by the registered-product path (r_scale_result)
             OP_CLAMP: begin
                 result = p_src0;  // identity clamp for int8
             end
@@ -223,9 +219,24 @@ module vec_engine (
 
     // The ALU result is registered in S_PROCESS so that the multiply / shift /
     // clamp cone never feeds the port registers directly.
+    // SCALE_SHIFT is split over two cycles: the multiply is registered in
+    // S_PROCESS (DSP only), the barrel shift and clamp happen in S_RESULT
+    // together with the write issue.
+    logic signed [31:0] r_scale_raw_q;
+    logic signed [7:0]  r_scale_result;
     always_ff @(posedge clk) begin
-        if (state == S_PROCESS)
-            r_result_q <= result;
+        if (state == S_PROCESS) begin
+            r_result_q    <= result;
+            r_scale_raw_q <= scale_raw;
+            r_wr_addr_q   <= r_copy2d ? (r_dst_base + r_row_idx * r_dst_stride + r_col_idx)
+                                      : (r_dst_base + r_idx);
+        end
+    end
+    always_comb begin
+        scale_shifted = 16'(r_scale_raw_q >>> r_shift);
+        if (scale_shifted > 16'sd127)       r_scale_result = 8'sd127;
+        else if (scale_shifted < -16'sd128) r_scale_result = -8'sd128;
+        else                                r_scale_result = scale_shifted[7:0];
     end
 
     // SRAM port outputs are registered: reads are issued in S_READ and are
@@ -255,9 +266,9 @@ module vec_engine (
             end
             if (state == S_RESULT) begin
                 sram_wr_en   <= 1'b1;
-                sram_wr_addr <= r_copy2d ? (r_dst_base + r_row_idx * r_dst_stride + r_col_idx)
-                                         : (r_dst_base + r_idx);
-                sram_wr_data <= r_copy2d ? p_src0[DATA_W-1:0] : r_result_q;
+                sram_wr_addr <= r_wr_addr_q;
+                sram_wr_data <= r_copy2d ? p_src0[DATA_W-1:0]
+                               : (r_opcode == OP_SCALE_SHIFT) ? r_scale_result : r_result_q;
             end
         end
     end

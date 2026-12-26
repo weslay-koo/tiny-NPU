@@ -34,6 +34,7 @@ module mean_var_engine (
     typedef enum logic [2:0] {
         S_IDLE,
         S_ACCUM,       // accumulating sum and sum_sq
+        S_ACCUM_LAST,  // last element registered, divide initialised next cycle
         S_DIVIDE,      // computing mean = sum / length
         S_VARIANCE,    // computing var = sum_sq/length - mean^2
         S_DONE
@@ -66,7 +67,8 @@ module mean_var_engine (
         state_nxt = state;
         case (state)
             S_IDLE:      if (start) state_nxt = S_ACCUM;
-            S_ACCUM:     if (din_valid && din_last) state_nxt = S_DIVIDE;
+            S_ACCUM:     if (din_valid && din_last) state_nxt = S_ACCUM_LAST;
+            S_ACCUM_LAST: state_nxt = S_DIVIDE;
             S_DIVIDE:    if (div_count == 6'd0 && div_phase) state_nxt = S_VARIANCE;
             S_VARIANCE:  state_nxt = S_DONE;
             S_DONE:      state_nxt = S_IDLE;
@@ -93,6 +95,26 @@ module mean_var_engine (
     assign din_ext = 16'(signed'(din));
     assign din_sq  = 16'(din) * 16'(din);   // 8b*8b = 16b
 
+    // The element is registered first so that the square / accumulate /
+    // divide-init cone starts at a register (the caller presents din for one
+    // cycle; the accumulation happens one cycle later with identical values).
+    logic               r_dv_d, r_last_d;
+    logic signed [15:0] r_din_ext_q;
+    logic        [15:0] r_din_sq_q;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            r_dv_d      <= 1'b0;
+            r_last_d    <= 1'b0;
+            r_din_ext_q <= '0;
+            r_din_sq_q  <= '0;
+        end else begin
+            r_dv_d      <= (state == S_ACCUM) && din_valid;
+            r_last_d    <= din_last;
+            r_din_ext_q <= din_ext;
+            r_din_sq_q  <= din_sq;
+        end
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             r_sum    <= '0;
@@ -100,9 +122,9 @@ module mean_var_engine (
         end else if (start) begin
             r_sum    <= '0;
             r_sum_sq <= '0;
-        end else if (state == S_ACCUM && din_valid) begin
-            r_sum    <= r_sum + 32'(din_ext);
-            r_sum_sq <= r_sum_sq + 48'(din_sq);
+        end else if (r_dv_d) begin
+            r_sum    <= r_sum + 32'(r_din_ext_q);
+            r_sum_sq <= r_sum_sq + 48'(r_din_sq_q);
         end
     end
 
@@ -120,15 +142,15 @@ module mean_var_engine (
             sq_div_remainder <= '0;
             sq_div_quotient  <= '0;
             div_phase     <= 1'b0;
-        end else if (state == S_ACCUM && din_valid && din_last) begin
+        end else if (r_dv_d && r_last_d) begin
             // Initialize division of sum by length
             // We want Q8.8 result, so shift sum left by 8 before dividing
-            div_remainder <= 48'(signed'(r_sum + 32'(din_ext))) << 8;
+            div_remainder <= 48'(signed'(r_sum + 32'(r_din_ext_q))) << 8;
             div_quotient  <= '0;
             div_count     <= 6'd32;
             div_phase     <= 1'b0;
             // Pre-compute for sum_sq division
-            sq_div_remainder <= (r_sum_sq + 48'(din_sq)) << 8;
+            sq_div_remainder <= (r_sum_sq + 48'(r_din_sq_q)) << 8;
             sq_div_quotient  <= '0;
         end else if (state == S_DIVIDE && div_count > 6'd0) begin
             if (!div_phase) begin

@@ -260,6 +260,21 @@ layernorm's second port (beta) and by vec's second port (src1). It is loaded by 
 - In legacy (ucode) mode the GEMM instruction's `imm` is passed to the engine unchanged (`imm[7:0]` = requant scale,
   `imm[15:8]` = requant shift, used when `flags[2]` is set); previously it was fixed at 0.
 
+**TNP-017 phase 2a (U280 `top.sv`)** adds the LLaMA engines RMSNorm and RoPE to the legacy path; the engine count is now
+`NUM_ENGINES = 8` (6 = RMSNorm, 7 = RoPE) and the scoreboard issues all eight. Both engines use SRAM0 (port A read /
+port B write) for the activations and SRAM1 for their parameters, and they take part in the SRAM-user exclusion rule
+(GEMM, DMA, softmax, layernorm, gelu, vec, rmsnorm, rope: only one of them runs at a time).
+
+| Instruction | Fields | Semantics (fixed reference) |
+|---|---|---|
+| `OP_RMSNORM` | `src0` = x (SRAM0), `dst` = output (SRAM0), `src1` = gamma (SRAM1), `N` = row length | `sum_sq = sum(x^2)`, `rms = floor((sum_sq << 8) / N)`, `idx = min(255, floor(rms / 65536))`, `inv = RSQRT_LUT[idx]`, `out = clamp_int8((x * gamma) * inv >>> 16)` |
+| `OP_ROPE` | `src0` = Q/K `[M, N]` (SRAM0), `dst` (SRAM0), `src1` = sin table (SRAM1), `imm` = cos table (SRAM1), `M` = rows, `N` = head_dim (even), `K` = position offset | per row `r`, pair `i`: `pos = r + K`; `even = (q[2i]*cos - q[2i+1]*sin + 64) >>> 7`, `odd = (q[2i]*sin + q[2i+1]*cos + 64) >>> 7`, clamped to int8; sin/cos are Q1.7 int8 tables indexed by `pos * N/2 + i` |
+
+The SRAM1 requirement of a LLaMA block (gamma tables, sin/cos, residual vectors) is about 5.7 KB, well inside the 32 KB.
+The KV cache is **not** connected in this phase: `KV_APPEND` / `KV_READ` still do not complete (phase 2b will add the
+on-chip `kv_cache_bank` with an interface reserved for HBM / DDR4). The old C++ goldens of `tb_llama_block` are no longer
+a reference; the fixed reference above is.
+
 ### External Memory (DDR)
 
 **LLM Mode**: Weights for all layers are stored in external DDR memory and loaded one block at a time via DMA. The weight file (`weights.bin`) is ~226KB.
