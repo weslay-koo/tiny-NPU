@@ -271,9 +271,38 @@ port B write) for the activations and SRAM1 for their parameters, and they take 
 | `OP_ROPE` | `src0` = Q/K `[M, N]` (SRAM0), `dst` (SRAM0), `src1` = sin table (SRAM1), `imm` = cos table (SRAM1), `M` = rows, `N` = head_dim (even), `K` = position offset | per row `r`, pair `i`: `pos = r + K`; `even = (q[2i]*cos - q[2i+1]*sin + 64) >>> 7`, `odd = (q[2i]*sin + q[2i+1]*cos + 64) >>> 7`, clamped to int8; sin/cos are Q1.7 int8 tables indexed by `pos * N/2 + i` |
 
 The SRAM1 requirement of a LLaMA block (gamma tables, sin/cos, residual vectors) is about 5.7 KB, well inside the 32 KB.
-The KV cache is **not** connected in this phase: `KV_APPEND` / `KV_READ` still do not complete (phase 2b will add the
-on-chip `kv_cache_bank` with an interface reserved for HBM / DDR4). The old C++ goldens of `tb_llama_block` are no longer
-a reference; the fixed reference above is.
+**TNP-018 phase 2b** connects the KV cache to the legacy path: `kv_ctrl` plus the on-chip block-RAM cache
+`kv_cache_bank`, reached through the `kv_cache_backend` seam (see below). KV commands no longer hang.
+
+| Instruction | Fields | Semantics |
+|---|---|---|
+| `OP_KV_APPEND` | `src0` = vector in SRAM0, `M` = layer, `N` = vector length (`HEAD_DIM`), `K` = time index, `imm` = head, `flags[0]` = 0 for K / 1 for V | stores the `N` bytes at `{K or V, layer, head, time}` |
+| `OP_KV_READ` | `dst` = SRAM0 destination, `M` = layer, `N` = vector length, `K` = number of vectors (positions 0 .. K-1), `imm` = head, `flags[0]` = K / V | writes the vectors to `dst + t * N`, one after the other; `K = 0` does nothing |
+
+KV commands are issued to the DMA engine slot (engine 5), so the SRAM-user mutex already keeps every other SRAM0
+user out while the cache is accessed, and the done pulse clears the DMA slot through `engine_done_vec[5]`.
+
+**Legacy INT8 LayerNorm and Softmax (TNP-018 fixes).** The legacy `OP_LAYERNORM` follows this fixed reference
+(unit gamma 127, beta from SRAM1):
+
+- `sum_s = sum(x)` (signed), `sum_sq = sum(x^2)`, `N = length`
+- `mean = trunc0((sum_s * 256) / N)` (signed Q8.8), `eq = floor((sum_sq * 256) / N)` (Q8.8)
+- `var = max(0, (eq << 8) - mean * mean)` (Q16.16), `idx = min(255, var >> 24)`, `inv = RSQRT_LUT[idx]`
+- per element: `centered = (x << 8) - mean`, `scaled = (centered * inv) >>> 16`, `g = (scaled * 127) >>> 7`,
+  `out = clamp_int8((g + (beta << 8)) >>> 8)`
+
+The legacy `OP_SOFTMAX` ignores `imm`: its scale is always 1.0 (the baseline semantics). Only the graph-mode
+softmax uses the Q8.8 `imm` scale.
+
+Capacity of the on-chip cache (default parameters): `2 * MAX_LAYERS * MAX_HEADS * MAX_SEQ * HEAD_DIM * DW` =
+`2 * 4 * 4 * 512 * 16 * 8` = 262,144 bytes (256 KB, about 57 RAMB36). The backend interface
+(`rtl/mem/kv_cache_backend.sv`) is the single seam between `kv_ctrl` and the physical cache: an append handshake
+(`append_valid` / `append_ready`, `append_layer` / `append_head` / `append_time` / `append_is_v`, `append_data`,
+`append_done`) and a read handshake (`read_req_valid` / `read_req_ready`, `read_layer` / `read_head` /
+`read_time_start` / `read_time_len` / `read_is_v`, `read_data_valid` / `read_data` / `read_data_last`). A later
+HBM hot-cache or DDR4 cold-cache backend replaces only the `kv_cache_bank` instance inside that module and must keep
+both handshakes; a response may take arbitrarily long. The old C++ goldens of `tb_llama_block` are no longer a
+reference; the fixed reference above is.
 
 ### External Memory (DDR)
 

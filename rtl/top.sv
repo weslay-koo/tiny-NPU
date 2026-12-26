@@ -192,6 +192,21 @@ module top
     logic [15:0] ve_rd0_addr, ve_rd1_addr, ve_wr_addr;
     logic [7:0]  ve_wr_data;
     logic [7:0]  ln_rd1_data, ve_rd1_data;
+    // KV cache (TNP-018 phase 2b): commands are issued to the DMA engine slot
+    logic [7:0]  kv_cmd_opcode, kv_cmd_flags;
+    logic [15:0] kv_cmd_src0, kv_cmd_dst, kv_cmd_len, kv_cmd_imm;
+    logic        kv_busy, kv_done, kv_rd_en, kv_wr_en;
+    logic [15:0] kv_rd_addr, kv_wr_addr;
+    logic [7:0]  kv_wr_data;
+    logic        kv_append_valid, kv_append_ready, kv_append_done, kv_append_is_v;
+    logic [1:0]  kv_append_layer, kv_append_head;
+    logic [8:0]  kv_append_time;
+    logic [127:0] kv_append_data;
+    logic        kv_read_req_valid, kv_read_req_ready, kv_read_is_v;
+    logic [1:0]  kv_read_layer, kv_read_head;
+    logic [8:0]  kv_read_time_start, kv_read_time_len;
+    logic        kv_read_data_valid, kv_read_data_last;
+    logic [127:0] kv_read_data;
     // phase 2a: rmsnorm / rope (LLaMA block)
     logic        rmsnorm_cmd_valid, rope_cmd_valid;
     logic [15:0] rmsnorm_cmd_src0, rmsnorm_cmd_dst, rmsnorm_cmd_len, rmsnorm_cmd_gamma;
@@ -252,7 +267,7 @@ module top
     assign engine_done_vec[2] = layernorm_done;
     assign engine_done_vec[3] = gelu_done;
     assign engine_done_vec[4] = vec_done;
-    assign engine_done_vec[5] = dma_rd_done | dma_wr_done | dma_cp_done;
+    assign engine_done_vec[5] = dma_rd_done | dma_wr_done | dma_cp_done | kv_done;   // KV shares the DMA engine slot
     assign engine_done_vec[6] = rmsnorm_done;
     assign engine_done_vec[7] = rope_done;
 
@@ -564,12 +579,12 @@ module top
         .dma_wr_cmd_flags   (dec_dma_wr_flags),
         // KV
         .kv_cmd_valid       (kv_cmd_valid),
-        .kv_cmd_opcode      (),
-        .kv_cmd_src0        (),
-        .kv_cmd_dst         (),
-        .kv_cmd_len         (),
-        .kv_cmd_flags       (),
-        .kv_cmd_imm         (),
+        .kv_cmd_opcode      (kv_cmd_opcode),
+        .kv_cmd_src0        (kv_cmd_src0),
+        .kv_cmd_dst         (kv_cmd_dst),
+        .kv_cmd_len         (kv_cmd_len),
+        .kv_cmd_flags       (kv_cmd_flags),
+        .kv_cmd_imm         (kv_cmd_imm),
         // RMSNorm (unused in full top)
         .rmsnorm_cmd_valid  (rmsnorm_cmd_valid),
         .rmsnorm_cmd_src0   (rmsnorm_cmd_src0),
@@ -1017,15 +1032,16 @@ module top
     // the SRAM0 -> SRAM1 copy read; layernorm / gelu / vec write.  The legacy
     // programs separate engines with BARRIER and the scoreboard serialises
     // commands, so the users are mutually exclusive and an OR tree is enough.
-    wire        legacy_rd_en   = ln_rd0_en | ge_rd_en | ve_rd0_en | rn_rd0_en | rp_rd0_en | dma_cp_rd_en_q;
+    wire        legacy_rd_en   = ln_rd0_en | ge_rd_en | ve_rd0_en | rn_rd0_en | rp_rd0_en | kv_rd_en | dma_cp_rd_en_q;
     wire [15:0] legacy_rd_addr = ({16{ln_rd0_en}}      & ln_rd0_addr)  | ({16{ge_rd_en}} & ge_rd_addr) |
                                  ({16{ve_rd0_en}}      & ve_rd0_addr)  | ({16{rn_rd0_en}} & rn_rd0_addr) |
-                                 ({16{rp_rd0_en}}      & rp_rd0_addr)  | ({16{dma_cp_rd_en_q}} & dma_cp_rd_addr_q);
-    wire        legacy_wr_en   = ln_wr_en | ge_wr_en | ve_wr_en | rn_wr_en | rp_wr_en;
+                                 ({16{rp_rd0_en}}      & rp_rd0_addr)  | ({16{kv_rd_en}} & kv_rd_addr) |
+                                 ({16{dma_cp_rd_en_q}} & dma_cp_rd_addr_q);
+    wire        legacy_wr_en   = ln_wr_en | ge_wr_en | ve_wr_en | rn_wr_en | rp_wr_en | kv_wr_en;
     wire [15:0] legacy_wr_addr = ({16{ln_wr_en}} & ln_wr_addr) | ({16{ge_wr_en}} & ge_wr_addr) | ({16{ve_wr_en}} & ve_wr_addr) |
-                                 ({16{rn_wr_en}} & rn_wr_addr) | ({16{rp_wr_en}} & rp_wr_addr);
+                                 ({16{rn_wr_en}} & rn_wr_addr) | ({16{rp_wr_en}} & rp_wr_addr) | ({16{kv_wr_en}} & kv_wr_addr);
     wire [7:0]  legacy_wr_data = ({8{ln_wr_en}} & ln_wr_data) | ({8{ge_wr_en}} & ge_wr_data) | ({8{ve_wr_en}} & ve_wr_data) |
-                                 ({8{rn_wr_en}} & rn_wr_data) | ({8{rp_wr_en}} & rp_wr_data);
+                                 ({8{rn_wr_en}} & rn_wr_data) | ({8{rp_wr_en}} & rp_wr_data) | ({8{kv_wr_en}} & kv_wr_data);
     // a legacy HBM -> SRAM1 load must not write SRAM0
     wire        dma_ld_wr_sram0 = dma_ld_wr_req & ~dma_ld_to_sram1;
     assign dbg_ok = ~gm_busy & ~dma_ld_active & (dma_st_state == DD_IDLE) & ~graph_mode & ~eng_wr_en & ~eng_rd_en
@@ -1627,7 +1643,7 @@ module top
         .length          (graph_mode ? gp_sm_length   : softmax_cmd_len),
         .src_base        (graph_mode ? gp_sm_src_base : softmax_cmd_src0),
         .dst_base        (graph_mode ? gp_sm_dst_base : softmax_cmd_dst),
-        .scale_factor    (graph_mode ? gp_sm_scale_factor : decoded_instr.imm),
+        .scale_factor    (graph_mode ? gp_sm_scale_factor : 16'd256),   // legacy softmax: imm is ignored, scale = 1.0
         .causal_mask_en  (graph_mode ? gp_sm_causal_mask_en : softmax_cmd_flags[4]),
         .causal_limit    (graph_mode ? gp_sm_causal_limit : decoded_instr.K),
         .rows            (graph_mode ? gp_sm_rows : 16'd1),
@@ -2013,6 +2029,89 @@ module top
     );
 
     // ------------------------------------------------------------------
+    // KV cache (TNP-018 phase 2b): kv_ctrl reads the K / V vector from SRAM0
+    // (append) or writes the cached vectors back to SRAM0 (read); the
+    // physical cache sits behind the kv_cache_backend seam (on-chip BRAM now,
+    // HBM / DDR4 later).  KV commands are issued to the DMA engine slot, so
+    // the SRAM-user mutex already excludes every other SRAM0 user.
+    // ------------------------------------------------------------------
+    localparam int KV_MAX_LAYERS = 4, KV_MAX_HEADS = 4, KV_MAX_SEQ = 512, KV_HEAD_DIM = 16, KV_DW = 8;
+    kv_ctrl #(
+        .MAX_LAYERS (KV_MAX_LAYERS),
+        .MAX_HEADS  (KV_MAX_HEADS),
+        .MAX_SEQ    (KV_MAX_SEQ),
+        .HEAD_DIM   (KV_HEAD_DIM),
+        .DW         (KV_DW)
+    ) u_kv_ctrl (
+        .clk             (clk),
+        .rst_n           (rst_eng),
+        .cmd_valid       (kv_cmd_valid),
+        .cmd_opcode      (kv_cmd_opcode),
+        .cmd_src0        (kv_cmd_src0),
+        .cmd_dst         (kv_cmd_dst),
+        .cmd_m           (decoded_instr.M),        // layer
+        .cmd_n           (decoded_instr.N),        // vector length (HEAD_DIM)
+        .cmd_k           (decoded_instr.K),        // time index (append) / time count (read)
+        .cmd_flags       (kv_cmd_flags),           // bit 0: 0 = K, 1 = V
+        .cmd_imm         (kv_cmd_imm),             // head
+        .sram_rd_en      (kv_rd_en),
+        .sram_rd_addr    (kv_rd_addr),
+        .sram_rd_data    (gemm_sram_dout),
+        .sram_wr_en      (kv_wr_en),
+        .sram_wr_addr    (kv_wr_addr),
+        .sram_wr_data    (kv_wr_data),
+        .append_valid    (kv_append_valid),
+        .append_ready    (kv_append_ready),
+        .append_layer    (kv_append_layer),
+        .append_head     (kv_append_head),
+        .append_time     (kv_append_time),
+        .append_is_v     (kv_append_is_v),
+        .append_data     (kv_append_data),
+        .append_done     (kv_append_done),
+        .read_req_valid  (kv_read_req_valid),
+        .read_req_ready  (kv_read_req_ready),
+        .read_layer      (kv_read_layer),
+        .read_head       (kv_read_head),
+        .read_time_start (kv_read_time_start),
+        .read_time_len   (kv_read_time_len),
+        .read_is_v       (kv_read_is_v),
+        .read_data_valid (kv_read_data_valid),
+        .read_data       (kv_read_data),
+        .read_data_last  (kv_read_data_last),
+        .busy            (kv_busy),
+        .done            (kv_done)
+    );
+
+    kv_cache_backend #(
+        .MAX_LAYERS (KV_MAX_LAYERS),
+        .MAX_HEADS  (KV_MAX_HEADS),
+        .MAX_SEQ    (KV_MAX_SEQ),
+        .HEAD_DIM   (KV_HEAD_DIM),
+        .DW         (KV_DW)
+    ) u_kv_backend (
+        .clk             (clk),
+        .rst_n           (rst_eng),
+        .append_valid    (kv_append_valid),
+        .append_ready    (kv_append_ready),
+        .append_layer    (kv_append_layer),
+        .append_head     (kv_append_head),
+        .append_time     (kv_append_time),
+        .append_is_v     (kv_append_is_v),
+        .append_data     (kv_append_data),
+        .append_done     (kv_append_done),
+        .read_req_valid  (kv_read_req_valid),
+        .read_req_ready  (kv_read_req_ready),
+        .read_layer      (kv_read_layer),
+        .read_head       (kv_read_head),
+        .read_time_start (kv_read_time_start),
+        .read_time_len   (kv_read_time_len),
+        .read_is_v       (kv_read_is_v),
+        .read_data_valid (kv_read_data_valid),
+        .read_data       (kv_read_data),
+        .read_data_last  (kv_read_data_last)
+    );
+
+    // ------------------------------------------------------------------
     // SRAM1: 32 KB x 8 parameter memory (beta / gamma / second operands /
     // RoPE tables in a later phase).  Port A is read by layernorm.rd1 and
     // vec.rd1 (only one legacy engine is active at a time); port B is
@@ -2125,7 +2224,7 @@ module top
 `ifndef SYNTHESIS
     always @(posedge clk) begin
         if (rst_int_n && issue_valid) begin
-            assert (issue_engine_id < NUM_ENGINES[2:0])
+            assert (issue_engine_id < NUM_ENGINES)   // 8 engines: compare at full width
                 else $error("Invalid engine ID: %0d", issue_engine_id);
         end
     end

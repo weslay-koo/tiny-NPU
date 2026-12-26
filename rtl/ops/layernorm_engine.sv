@@ -150,7 +150,7 @@ module layernorm_engine (
         .clk          (clk),
         .rst_n        (rst_n),
         .start        (mv_start),
-        .length       (r_length),
+        .length       (length),      // raw command input: valid in the start cycle (r_length latches at the same edge)
         .din_valid    (mv_din_valid),
         .din          (mv_din),
         .din_last     (mv_din_last),
@@ -607,27 +607,27 @@ module layernorm_engine (
     //   S_P2_SCALE   : INT8 : issue write = clamp((scaled_q >>> 16) * gamma >>> 7 + beta)
     //                  FP16 : gamma_q = scaled_q * gamma
     //   S_P2_SCALE2  : FP16 : issue low-byte write of gamma_q + beta
-    logic signed [15:0] centered;       // (x - mean) in Q8.8
-    logic signed [31:0] r_scaled_q;     // INT8 stage-1 product (Q8.24)
-    logic signed [31:0] r_gamma_q;      // INT8 stage-2 product (scaled * gamma >>> 7)
+    logic signed [31:0] centered;       // (x - mean) in Q8.8 (32-bit: x << 8 and mean both reach 2^15)
+    logic signed [63:0] r_scaled_q;     // INT8 stage-1 product (Q8.24, 64-bit)
+    logic signed [63:0] r_gamma_q;      // INT8 stage-2 product (scaled * gamma >>> 7)
     logic [15:0] fp16_centered;
     logic [15:0] r_fp16_scaled_q;       // FP16 stage-1 result
     logic [15:0] r_fp16_gamma_q;        // FP16 stage-2 result
-    logic signed [31:0] bias_added;
+    logic signed [63:0] bias_added;
     logic signed [7:0]  norm_result;
 
     always_comb begin
-        centered      = (16'(signed'(p_input)) <<< 8) - r_mean;                  // Q8.8
+        centered      = (32'(signed'(p_input)) <<< 8) - 32'(r_mean);             // Q8.8
         fp16_centered = fp16_sub(fp16_rd_val, r_mean_fp16);
     end
 
     always_ff @(posedge clk) begin
         if (state == S_P2_COMPUTE) begin
-            r_scaled_q      <= 32'(signed'(centered)) * 32'(signed'({1'b0, r_inv_std}));  // Q8.24
+            r_scaled_q      <= 64'(signed'(centered)) * 64'(signed'({1'b0, r_inv_std})); // 48-bit product
             r_fp16_scaled_q <= fp16_mul(fp16_centered, r_inv_std_fp16);
         end
         if (state == S_P2_SCALE) begin
-            r_gamma_q      <= ((r_scaled_q >>> 16) * 32'(signed'(p_gamma))) >>> 7;   // INT8: one multiply
+            r_gamma_q      <= ((r_scaled_q >>> 16) * 64'(signed'(p_gamma))) >>> 7;   // INT8: one multiply
             if (r_dtype == 2'd1)
                 r_fp16_gamma_q <= fp16_mul(r_fp16_scaled_q, fp16_gamma_val);
         end
@@ -635,7 +635,7 @@ module layernorm_engine (
 
     // INT8 stage 3 (S_P2_SCALE2): registered gamma product + beta (Q8.8), saturate
     always_comb begin
-        bias_added    = r_gamma_q + (32'(signed'(p_beta)) <<< 8);
+        bias_added    = r_gamma_q + (64'(signed'(p_beta)) <<< 8);
         if ((bias_added >>> 8) > 32'sd127)
             norm_result = 8'sd127;
         else if ((bias_added >>> 8) < -32'sd128)

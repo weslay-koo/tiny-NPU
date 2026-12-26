@@ -66,13 +66,15 @@ module kv_ctrl
 
     localparam int VEC_W = HEAD_DIM * DW;
 
-    typedef enum logic [2:0] {
+    typedef enum logic [3:0] {
         KV_IDLE,
-        KV_APPEND_RD,
+        KV_APPEND_RD,     // issue the SRAM read (registered outputs) / capture the previous byte
+        KV_APPEND_RD_W,   // read request on the SRAM
         KV_APPEND_WR,
         KV_READ_REQ,
         KV_READ_WAIT,
-        KV_READ_WR,
+        KV_READ_WR,       // issue the SRAM write (registered outputs)
+        KV_READ_WR_W,     // write on the SRAM, advance the byte counter
         KV_READ_NEXT,
         KV_DONE
     } kv_state_t;
@@ -94,7 +96,7 @@ module kv_ctrl
     logic [15:0] time_cnt;
 
     // SRAM0 read pipeline: data arrives 1 cycle after addr
-    logic        rd_pipe_valid;
+    logic        rd_pending;   // a read issued in the previous cycle: its data is valid now
 
     // State register
     always_ff @(posedge clk or negedge rst_n) begin
@@ -131,20 +133,14 @@ module kv_ctrl
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             byte_cnt <= '0;
-        end else begin
-            case (state_next)
-                KV_APPEND_RD: begin
-                    if (state == KV_IDLE || state == KV_APPEND_RD)
-                        byte_cnt <= (state == KV_IDLE) ? 16'd0 : byte_cnt + 16'd1;
-                end
-                KV_READ_WR: begin
-                    if (state == KV_READ_WAIT)
-                        byte_cnt <= 16'd0;
-                    else
-                        byte_cnt <= byte_cnt + 16'd1;
-                end
-                default: byte_cnt <= '0;
-            endcase
+        end else if (state == KV_IDLE && cmd_valid) begin
+            byte_cnt <= '0;
+        end else if (state == KV_APPEND_RD && rd_pending) begin
+            byte_cnt <= byte_cnt + 16'd1;          // byte captured
+        end else if (state == KV_READ_WR_W) begin
+            byte_cnt <= byte_cnt + 16'd1;          // write landed
+        end else if (state == KV_READ_NEXT) begin
+            byte_cnt <= '0;
         end
     end
 
@@ -155,11 +151,11 @@ module kv_ctrl
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            rd_pipe_valid <= 1'b0;
-            pack_idx      <= '0;
+            rd_pending <= 1'b0;
+            pack_idx   <= '0;
         end else begin
-            rd_pipe_valid <= sram_rd_en && (state == KV_APPEND_RD);
-            if (sram_rd_en && (state == KV_APPEND_RD))
+            rd_pending <= (state == KV_APPEND_RD_W);   // the byte issued before APPEND_RD_W is valid in APPEND_RD
+            if (state == KV_APPEND_RD && byte_cnt < n_r)
                 pack_idx <= byte_cnt;
         end
     end
@@ -170,7 +166,7 @@ module kv_ctrl
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             vec_reg <= '0;
-        end else if (rd_pipe_valid) begin
+        end else if (rd_pending && state == KV_APPEND_RD) begin
             vec_reg[pack_idx*8 +: 8] <= sram_rd_data;
         end else if (state == KV_READ_WAIT && read_data_valid) begin
             vec_reg <= read_data;
@@ -207,14 +203,14 @@ module kv_ctrl
             end
 
             KV_APPEND_RD: begin
-                // Issue SRAM0 reads for vec_len bytes
-                // byte_cnt counts 0..n_r-1 for issuing addresses
-                // Need one extra cycle for last byte's read latency
-                if (byte_cnt >= n_r) begin
-                    // All addresses issued, wait for last byte
-                    state_next = KV_APPEND_WR;
-                end
+                // A byte issued in the previous visit is valid now (captured
+                // below); byte_cnt counts the captured bytes
+                if (byte_cnt >= n_r)
+                    state_next = KV_APPEND_WR;      // all bytes captured
+                else
+                    state_next = KV_APPEND_RD_W;    // issue the read for byte_cnt
             end
+            KV_APPEND_RD_W: state_next = KV_APPEND_RD;
 
             KV_APPEND_WR: begin
                 if (append_done)
@@ -231,9 +227,12 @@ module kv_ctrl
                     state_next = KV_READ_WR;
             end
 
-            KV_READ_WR: begin
+            KV_READ_WR:   state_next = KV_READ_WR_W;             // issue the write for byte_cnt
+            KV_READ_WR_W: begin
                 if (byte_cnt >= n_r - 16'd1)
                     state_next = KV_READ_NEXT;
+                else
+                    state_next = KV_READ_WR;
             end
 
             KV_READ_NEXT: begin
@@ -252,45 +251,44 @@ module kv_ctrl
     end
 
     // Output logic
+    // Handshake outputs (combinational)
     always_comb begin
-        sram_rd_en   = 1'b0;
-        sram_rd_addr = '0;
-        sram_wr_en   = 1'b0;
-        sram_wr_addr = '0;
-        sram_wr_data = '0;
-        append_valid = 1'b0;
+        append_valid   = 1'b0;
         read_req_valid = 1'b0;
-        done         = 1'b0;
-
+        done           = 1'b0;
         case (state)
-            KV_APPEND_RD: begin
-                // Issue SRAM0 read for byte[byte_cnt]
-                if (byte_cnt < n_r) begin
-                    sram_rd_en   = 1'b1;
-                    sram_rd_addr = src_r + byte_cnt;
-                end
-            end
-
-            KV_APPEND_WR: begin
-                append_valid = 1'b1;
-            end
-
-            KV_READ_REQ: begin
-                read_req_valid = 1'b1;
-            end
-
-            KV_READ_WR: begin
-                sram_wr_en   = 1'b1;
-                sram_wr_addr = dst_r + time_cnt * n_r + byte_cnt;
-                sram_wr_data = vec_reg[byte_cnt*8 +: 8];
-            end
-
-            KV_DONE: begin
-                done = 1'b1;
-            end
-
+            KV_APPEND_WR: append_valid   = 1'b1;
+            KV_READ_REQ:  read_req_valid = 1'b1;
+            KV_DONE:      done           = 1'b1;
             default: ;
         endcase
+    end
+
+    // SRAM port outputs are registered: the read for byte_cnt is issued in
+    // KV_APPEND_RD and is on the SRAM in KV_APPEND_RD_W (data valid back in
+    // KV_APPEND_RD); the write for byte_cnt is issued in KV_READ_WR and is on
+    // the SRAM in KV_READ_WR_W.  No controller logic sits on the shared SRAM
+    // port pins.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sram_rd_en   <= 1'b0;
+            sram_rd_addr <= '0;
+            sram_wr_en   <= 1'b0;
+            sram_wr_addr <= '0;
+            sram_wr_data <= '0;
+        end else begin
+            sram_rd_en <= 1'b0;
+            sram_wr_en <= 1'b0;
+            if (state == KV_APPEND_RD && byte_cnt < n_r) begin
+                sram_rd_en   <= 1'b1;
+                sram_rd_addr <= src_r + byte_cnt;
+            end
+            if (state == KV_READ_WR) begin
+                sram_wr_en   <= 1'b1;
+                sram_wr_addr <= dst_r + time_cnt * n_r + byte_cnt;
+                sram_wr_data <= vec_reg[byte_cnt*8 +: 8];
+            end
+        end
     end
 
     // Append port wiring
